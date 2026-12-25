@@ -14,7 +14,7 @@ import javax.crypto.*
 import javax.crypto.spec.*
 
 data class Field(val label: String, val value: String = "", val secret: Boolean = false)
-data class Item(val id: String, val type: String, val title: String, val folder: String, val fields: List<Field>)
+data class Item(val id: String, val type: String, val title: String, val folder: String, val fields: List<Field>, val fav: Boolean = false)
 data class Data(val folders: List<String>, val items: List<Item>)
 
 class Vault(ctx: Context) {
@@ -81,9 +81,22 @@ class Vault(ctx: Context) {
     fun disableFinger() { prefs.edit().remove("bio").apply(); ks.deleteEntry("bio") }
     fun lock() { key = null }
 
+    // Reports where this phone really keeps the Keystore key
+    fun hardwareLevel(): String = runCatching {
+        val k = ks.getKey("pin", null) as SecretKey
+        val info = SecretKeyFactory.getInstance(k.algorithm, "AndroidKeyStore")
+            .getKeySpec(k, android.security.keystore.KeyInfo::class.java) as android.security.keystore.KeyInfo
+        if (android.os.Build.VERSION.SDK_INT >= 31) when (info.securityLevel) {
+            KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox security chip"
+            KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "Hardware (TEE)"
+            KeyProperties.SECURITY_LEVEL_SOFTWARE -> "Software only"
+            else -> "Secure level not specified"
+        } else if (info.isInsideSecureHardware) "Hardware-backed" else "Software only"
+    }.getOrDefault("Could not check")
+
     fun save(d: Data) {
         val items = d.items.map { i ->
-            JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder)
+            JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder).put("fav", i.fav)
                 .put("fields", JSONArray(i.fields.map { JSONObject().put("l", it.label).put("v", it.value).put("s", it.secret) }))
         }
         val json = JSONObject().put("folders", JSONArray(d.folders)).put("items", JSONArray(items)).toString()
@@ -98,7 +111,7 @@ class Vault(ctx: Context) {
         val f = j.getJSONArray("folders")
         return Data((0 until f.length()).map { f.getString(it) }, j.getJSONArray("items").objects().map { i ->
             Item(i.getString("id"), i.getString("type"), i.getString("title"), i.getString("folder"),
-                i.getJSONArray("fields").objects().map { Field(it.getString("l"), it.getString("v"), it.getBoolean("s")) })
+                i.getJSONArray("fields").objects().map { Field(it.getString("l"), it.getString("v"), it.getBoolean("s")) }, i.optBoolean("fav"))
         })
     }
 }
