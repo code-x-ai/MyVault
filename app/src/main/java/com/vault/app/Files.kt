@@ -32,6 +32,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.graphics.ImageBitmap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -93,20 +98,22 @@ fun Viewer(name: String, type: String, bytes: ByteArray, active: () -> Unit, cop
 
 @Composable
 private fun Picture(bytes: ByteArray) {
-    val image = remember {
-        runCatching {
+    val result by produceState<Result<ImageBitmap>?>(null) {
+        value = withContext(Dispatchers.Default) { runCatching {
             ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
                 decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 2048))
             }.asImageBitmap()
-        }.getOrNull()
+        } }
     }
+    val image = result?.getOrNull()
     var zoom by remember { mutableStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     val state = rememberTransformableState { z, p, _ ->
         zoom = (zoom * z).coerceIn(1f, 6f)
         pan = if (zoom == 1f) Offset.Zero else pan + p
     }
-    if (image == null) Text("Cannot show this image")
+    if (result == null) CircularProgressIndicator()
+    else if (image == null) Text("Cannot show this image")
     else Image(image, null, Modifier.fillMaxSize().clipToBounds().transformable(state)
         .graphicsLayer(scaleX = zoom, scaleY = zoom, translationX = pan.x, translationY = pan.y))
 }
@@ -133,18 +140,29 @@ private fun Pages(bytes: ByteArray) {
     val context = LocalContext.current
     val pdf = remember { runCatching { openPdf(context, bytes) }.getOrNull() }
     if (pdf == null) { Text("Cannot open this PDF (it may be password protected)"); return }
-    DisposableEffect(Unit) { onDispose { pdf.close() } }
+    val count = remember { pdf.pageCount }
+    val closed = remember { AtomicBoolean(false) }
+    DisposableEffect(Unit) { onDispose { synchronized(pdf) { closed.set(true); pdf.close() } } }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(pdf.pageCount) { n ->
-            val image = remember {
-                pdf.openPage(n).use { page ->
-                    val bitmap = Bitmap.createBitmap(1080, maxOf(1, 1080 * page.height / page.width), Bitmap.Config.ARGB_8888)
-                    bitmap.eraseColor(android.graphics.Color.WHITE)
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    bitmap.asImageBitmap()
+        items(count) { n ->
+            // Pages are drawn in the background, one at a time
+            val image by produceState<ImageBitmap?>(null) {
+                value = withContext(Dispatchers.IO) {
+                    synchronized(pdf) {
+                        if (closed.get()) null else runCatching {
+                            pdf.openPage(n).use { page ->
+                                val bitmap = Bitmap.createBitmap(1080, maxOf(1, 1080 * page.height / page.width), Bitmap.Config.ARGB_8888)
+                                bitmap.eraseColor(android.graphics.Color.WHITE)
+                                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                bitmap.asImageBitmap()
+                            }
+                        }.getOrNull()
+                    }
                 }
             }
-            Image(image, null, Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+            val ready = image
+            if (ready != null) Image(ready, null, Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+            else Box(Modifier.fillMaxWidth().height(480.dp), Alignment.Center) { CircularProgressIndicator() }
         }
     }
 }
@@ -158,6 +176,15 @@ private fun Audio(bytes: ByteArray, active: () -> Unit) {
     var playing by remember { mutableStateOf(false) }
     var at by remember { mutableStateOf(0f) }
     var drag by remember { mutableStateOf<Float?>(null) }
+    // Stop sound as soon as the app leaves the screen
+    val activity = LocalContext.current as ComponentActivity
+    DisposableEffect(Unit) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && total > 0 && player.isPlaying) player.pause()
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
     DisposableEffect(Unit) {
         runCatching {
             player.setDataSource(object : MediaDataSource() {

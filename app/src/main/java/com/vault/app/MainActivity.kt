@@ -142,7 +142,11 @@ class MainActivity : ComponentActivity() {
                     }
                         viewing?.let { f ->
                             Surface(Modifier.fillMaxSize()) {
-                                Viewer(f.name, f.type, remember(f) { vault.readFile(f.id) }, { lastTouch = SystemClock.elapsedRealtime() }, { copy(it) }) { viewing = null }
+                                val bytes by produceState<ByteArray?>(null, f) {
+                                    value = withContext(Dispatchers.IO) { runCatching { vault.readFile(f.id) }.getOrDefault(ByteArray(0)) }
+                                }
+                                bytes?.let { b -> Viewer(f.name, f.type, b, { lastTouch = SystemClock.elapsedRealtime() }, { copy(it) }) { viewing = null } }
+                                    ?: Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
                             }
                         }
                     }
@@ -369,7 +373,9 @@ class MainActivity : ComponentActivity() {
                                                 Text(f, style = MaterialTheme.typography.titleLarge)
                                             }
                                             if (f in d.folders && f != "General") TextButton({ dialog = "remove" }) { Text("Delete this folder") }
-                                            val list = d.items.filter { inside(it, f) && it.title.contains(query, true) }.sortedBy { it.title.lowercase() }
+                                            val list = remember(d, f, query) {
+                                                d.items.filter { inside(it, f) && it.title.contains(query, true) }.sortedBy { it.title.lowercase() }
+                                            }
                                             if (list.isEmpty()) Text("Nothing here yet. Tap Add to save something.")
                                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
                                                 items(list, key = { it.id }) { item ->
@@ -822,7 +828,7 @@ class MainActivity : ComponentActivity() {
                             }
                             close()
                         } catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { msg = "Wrong password or not a Keyora backup"; busy = false }
+                        catch (e: Exception) { msg = if (export) "Export failed. Check free storage." else "Wrong password or not a Keyora backup"; busy = false }
                     }
                 }
             }, enabled = !busy) { Text(if (busy) "Please wait…" else if (export) "Export" else "Import") }
