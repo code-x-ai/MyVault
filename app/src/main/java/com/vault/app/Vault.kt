@@ -17,7 +17,9 @@ import javax.crypto.spec.*
 data class Field(val label: String, val value: String = "", val secret: Boolean = false)
 data class Item(val id: String, val type: String, val title: String, val folder: String, val fields: List<Field>, val fav: Boolean = false, val files: List<Att> = emptyList(), val deletedAt: Long = 0)
 data class Att(val id: String, val name: String, val type: String)
-data class Data(val folders: List<String>, val items: List<Item>, val bin: List<Item> = emptyList())
+data class Data(val folders: List<String>, val items: List<Item>, val bin: List<Item> = emptyList(),
+    val pins: Set<String> = emptySet(), val locks: Map<String, String> = emptyMap(),
+    val gone: Map<String, Long> = emptyMap(), val settings: String = "")
 
 class Vault(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("v", 0)
@@ -81,6 +83,15 @@ class Vault(ctx: Context) {
         } catch (e: AEADBadTagException) { false }
     }
 
+    // Folder passwords are stored only as salted hashes
+    private fun hash(pw: String, salt: ByteArray) = Base64.encodeToString(pinKey(pw, salt, fast).encoded, Base64.NO_WRAP)
+    fun makeLock(pw: String): String {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        return Base64.encodeToString(salt, Base64.NO_WRAP) + ":" + hash(pw, salt)
+    }
+    fun checkLock(pw: String, lock: String) =
+        pw.isNotEmpty() && hash(pw, Base64.decode(lock.substringBefore(':'), Base64.NO_WRAP)) == lock.substringAfter(':')
+
     fun changePin(old: String, new: String): Boolean {
         if (!unlock(old)) return false
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
@@ -117,7 +128,7 @@ class Vault(ctx: Context) {
     // .kyr v2: "KEYORA", version, salt, then separately encrypted records (data, then each attachment)
     private val magic = "KEYORA".toByteArray()
     fun exportBackup(all: Data, password: String, target: File) {
-        val d = all.copy(bin = emptyList())
+        val d = all.copy(bin = emptyList(), gone = emptyMap())
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val k = pinKey(password, salt, 600_000)
         DataOutputStream(target.outputStream().buffered()).use { out ->
@@ -153,7 +164,8 @@ class Vault(ctx: Context) {
             JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder).put("fav", i.fav).put("del", i.deletedAt).put("files", JSONArray(i.files.map { JSONObject().put("i", it.id).put("n", it.name).put("t", it.type) }))
                 .put("fields", JSONArray(i.fields.map { JSONObject().put("l", it.label).put("v", it.value).put("s", it.secret) }))
         }
-        return JSONObject().put("folders", JSONArray(d.folders)).put("items", JSONArray(items)).toString()
+        return JSONObject().put("folders", JSONArray(d.folders)).put("items", JSONArray(items))
+            .put("pins", JSONArray(d.pins)).put("locks", JSONObject(d.locks)).put("gone", JSONObject(d.gone)).put("settings", d.settings).toString()
     }
 
     fun save(d: Data) {
@@ -168,7 +180,8 @@ class Vault(ctx: Context) {
         val d = fromJson(String(open(key!!, file.readFully())))
         val limit = System.currentTimeMillis() - 30L * 86_400_000
         val kept = d.bin.filter { it.deletedAt > limit }
-        return if (kept.size == d.bin.size) d else d.copy(bin = kept).also { save(it) }
+        val gone = d.gone.filterValues { it > limit }
+        return if (kept.size == d.bin.size && gone.size == d.gone.size) d else d.copy(bin = kept, gone = gone).also { save(it) }
     }
 
     private fun fromJson(text: String): Data {
@@ -181,6 +194,10 @@ class Vault(ctx: Context) {
                 i.optJSONArray("files")?.objects()?.map { Att(it.getString("i"), it.getString("n"), it.getString("t")) } ?: emptyList(), i.optLong("del"))
         }
         val (bin, items) = all.partition { it.deletedAt > 0 }
-        return Data((0 until f.length()).map { f.getString(it) }, items, bin)
+        val p = j.optJSONArray("pins") ?: JSONArray()
+        val l = j.optJSONObject("locks") ?: JSONObject()
+        val g = j.optJSONObject("gone") ?: JSONObject()
+        return Data((0 until f.length()).map { f.getString(it) }, items, bin, (0 until p.length()).map { p.getString(it) }.toSet(),
+            l.keys().asSequence().associateWith { l.getString(it) }, g.keys().asSequence().associateWith { g.getLong(it) }, j.optString("settings"))
     }
 }

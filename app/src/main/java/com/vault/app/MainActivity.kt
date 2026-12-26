@@ -1,5 +1,5 @@
 @file:Suppress("DEPRECATION")
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 package com.vault.app
 
 import android.content.ClipData
@@ -9,6 +9,8 @@ import android.os.*
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import android.widget.Toast
 import android.net.Uri
+import android.hardware.biometrics.BiometricPrompt
+import org.json.JSONObject
 import android.content.Intent
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -118,10 +120,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
         window.setFlags(FLAG_SECURE, FLAG_SECURE)
         vault = Vault(this)
-        light = ui.getBoolean("light", false)
-        folderView = ui.getBoolean("folders", true)
-        minutes = ui.getInt("min", 1)
-        clipSeconds = ui.getInt("clip", 30)
+        loadSettings()
         setContent { SecureClipboard {
             LaunchedEffect(splash, resumed) { if (splash && resumed) { delay(1600); splash = false } }
             LaunchedEffect(light) {
@@ -167,6 +166,10 @@ class MainActivity : ComponentActivity() {
     private var minutes by mutableStateOf(1)
     private var clipSeconds by mutableStateOf(30)
     private var splash by mutableStateOf(true)
+    private var cwd by mutableStateOf("")
+    private var sel by mutableStateOf(setOf<String>())
+    private var opened by mutableStateOf(setOf<String>())
+    private var inDisplay by mutableStateOf(false)
     private var lastTouch = 0L
     private val ui by lazy { getSharedPreferences("ui", 0) }
     override fun onUserInteraction() { super.onUserInteraction(); lastTouch = SystemClock.elapsedRealtime() }
@@ -175,7 +178,7 @@ class MainActivity : ComponentActivity() {
         if (data != null) picked = uri
     }
 
-    private fun lock() { cancel?.cancel(); viewing = null; picked = null; vault.lock(); data = null }
+    private fun lock() { cancel?.cancel(); viewing = null; picked = null; opened = emptySet(); sel = emptySet(); cwd = ""; vault.lock(); data = null }
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     private fun pickerClosed() { if (SystemClock.elapsedRealtime() - pickedAt > minutes * 60_000L) lock(); pickedAt = 0; lastTouch = SystemClock.elapsedRealtime() }
 
@@ -203,6 +206,20 @@ class MainActivity : ComponentActivity() {
             val c = vault.fingerCipher(enable)
             cancel?.cancel()
             cancel = CancellationSignal()
+            if (inDisplay) {
+                // The system dialog shows where an under-screen sensor is
+                BiometricPrompt.Builder(this).setTitle("Touch the fingerprint sensor")
+                    .setNegativeButton("Use PIN", mainExecutor) { _, _ -> msg("") }.build()
+                    .authenticate(BiometricPrompt.CryptoObject(c), cancel!!, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            vault.fingerDone(result.cryptoObject.cipher!!, enable)
+                            data = vault.load()
+                            msg("Fingerprint enabled")
+                        }
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = msg(errString.toString())
+                    })
+                return
+            }
             msg("Touch the fingerprint sensor")
             // FingerprintManager is fingerprint-only, so face unlock is never offered
             fm.authenticate(FingerprintManager.CryptoObject(c), cancel, 0, object : FingerprintManager.AuthenticationCallback() {
@@ -317,7 +334,7 @@ class MainActivity : ComponentActivity() {
         AnimatedContent(editing, label = "editor", contentKey = { it != null }, transitionSpec = {
             (fadeIn(tween(250)) + slideInVertically(tween(300)) { if (targetState != null) it / 10 else 0 }) togetherWith fadeOut(tween(150))
         }) { current ->
-            if (current != null) Editor(current, d.folders, d.items.any { it.id == current.id }) { result, delete ->
+            if (current != null) Editor(current, d.folders.filter { !locked(d, it) }, d.items.any { it.id == current.id }) { result, delete ->
                 if (result != null) {
                     val others = d.items.filter { it.id != result.id }
                     commit(if (delete) d.copy(items = others, bin = d.bin + current.copy(deletedAt = System.currentTimeMillis()))
@@ -337,7 +354,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             ) { pad ->
-                BackHandler(folderView && folder != "All" && pager.currentPage == 0) { folder = "All" }
+                BackHandler((cwd != "" || sel.isNotEmpty()) && pager.currentPage == 0) {
+                    if (sel.isNotEmpty()) sel = emptySet() else cwd = cwd.substringBeforeLast('/', "")
+                }
                 HorizontalPager(pager, Modifier.fillMaxSize().padding(pad), beyondViewportPageCount = 2) { page ->
                     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)
                         .then(if (page == 0) Modifier else Modifier.verticalScroll(rememberScrollState())), Arrangement.spacedBy(12.dp)) {
@@ -345,65 +364,14 @@ class MainActivity : ComponentActivity() {
                         when (page) {
                             0 -> {
                                 Input(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
-                                    placeholder = { Text("Search ${d.items.size} items") }, leadingIcon = { Icon(Icons.Default.Search, null) })
-                                if (!folderView) Chips(listOf("All", favs) + d.folders + "+ Folder", folder) { if (it == "+ Folder") dialog = "folder" else folder = it }
-                                AnimatedContent(folder, label = "folder", transitionSpec = {
-                                    val side = if (targetState == "All") -1 else 1
-                                    (slideInHorizontally(tween(300)) { it * side / 3 } + fadeIn(tween(300))) togetherWith
-                                        (slideOutHorizontally(tween(300)) { -it * side / 3 } + fadeOut(tween(150)))
-                                }) { f ->
-                                    Column(Modifier.fillMaxSize(), Arrangement.spacedBy(8.dp)) {
-                                        if (folderView && f == "All" && query.isEmpty()) {
-                                            LazyVerticalGrid(GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                                verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
-                                                items(listOf(favs) + d.folders + "+ Folder") { tile ->
-                                                    val add = tile == "+ Folder"
-                                                    Card({ if (add) dialog = "folder" else folder = tile }) {
-                                                        Column(Modifier.fillMaxWidth().padding(16.dp), Arrangement.spacedBy(4.dp)) {
-                                                            Avatar(if (tile == favs) Icons.Rounded.Star else if (add) Icons.Rounded.CreateNewFolder else Icons.Rounded.Folder)
-                                                            Text(if (add) "New folder" else tile, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                                                            Text(if (add) "" else "${d.items.count { inside(it, tile) }} items", style = MaterialTheme.typography.bodySmall)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            if (folderView && f != "All") Row(verticalAlignment = Alignment.CenterVertically) {
-                                                IconButton({ folder = "All" }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Folders") }
-                                                Text(f, style = MaterialTheme.typography.titleLarge)
-                                            }
-                                            if (f in d.folders && f != "General") TextButton({ dialog = "remove" }) { Text("Delete this folder") }
-                                            val list = remember(d, f, query) {
-                                                d.items.filter { inside(it, f) && it.title.contains(query, true) }.sortedBy { it.title.lowercase() }
-                                            }
-                                            if (list.isEmpty()) Text("Nothing here yet. Tap Add to save something.")
-                                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
-                                                items(list, key = { it.id }) { item ->
-                                                    Card(onClick = { editing = item }, modifier = Modifier.animateItem().fillMaxWidth()) {
-                                                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                            Avatar(icon(item.type))
-                                                            Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                                                                Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                                                                Text("${item.type} · ${item.folder}", style = MaterialTheme.typography.bodySmall)
-                                                            }
-                                                            item.fields.firstOrNull { it.secret && it.value.isNotEmpty() }?.let { s ->
-                                                                IconButton({ copy(s.value) }) { Icon(Icons.Rounded.ContentCopy, "Copy") }
-                                                            }
-                                                            IconButton({ commit(d.copy(items = d.items.map { if (it.id == item.id) it.copy(fav = !it.fav) else it })) }) {
-                                                                Icon(Icons.Default.Star, "Favourite", tint = if (item.fav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                    placeholder = { Text("Search") }, leadingIcon = { Icon(Icons.Default.Search, null) })
+                                Browser(d, query, { commit(it) }) { editing = it }
                             }
                             1 -> Generator("Copy") { copy(it) }
                             else -> {
                                 Toggle("Light mode", light) { light = it; ui.edit().putBoolean("light", it).apply() }
                                 Toggle("Show folders first", folderView) { folderView = it; folder = "All"; ui.edit().putBoolean("folders", it).apply() }
+                                Toggle("Sensor is under the screen", inDisplay) { inDisplay = it; ui.edit().putBoolean("indisplay", it).apply() }
                                 Toggle("Fingerprint unlock", hasFinger) { on ->
                                     if (on) finger(true) { status = it; hasFinger = vault.hasFinger }
                                     else { vault.disableFinger(); hasFinger = false; status = "" }
@@ -416,7 +384,7 @@ class MainActivity : ComponentActivity() {
                                 Slider(clipSeconds.toFloat(), { clipSeconds = it.roundToInt(); ui.edit().putInt("clip", clipSeconds).apply() },
                                     valueRange = 30f..120f, steps = 5)
                                 OutlinedButton({ dialog = "pin" }, Modifier.fillMaxWidth()) { Text("Change PIN") }
-                                OutlinedButton({ dialog = "bin" }, Modifier.fillMaxWidth()) { Text("Recycle bin (${d.bin.size})") }
+                                OutlinedButton({ dialog = "bin" }, Modifier.fillMaxWidth()) { Text("Recycle bin (${d.bin.size + d.gone.size})") }
                                 Panel("Your vault") {
                                     Text("${d.items.size} items · ${d.items.sumOf { it.files.size }} attachments")
                                     d.folders.forEach { f ->
@@ -449,7 +417,8 @@ class MainActivity : ComponentActivity() {
         if (incoming != null) BackupDialog(d, false, { incoming?.delete(); incoming = null }) { other ->
             val added = other.items.filter { o -> d.items.none { it.id == o.id } }
             commit(d.copy(folders = (d.folders + other.folders).distinct(), items = d.items + added,
-                bin = d.bin.filter { b -> added.none { it.id == b.id } }))
+                bin = d.bin.filter { b -> added.none { it.id == b.id } }, pins = d.pins + other.pins, locks = other.locks + d.locks))
+            applySettings(other.settings)
             toast("Imported ${added.size} new items")
         }
         if (dialog == "add") ModalBottomSheet({ dialog = "" }) {
@@ -460,7 +429,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.clickable {
                             val fields = spec.split(",").filter { it.isNotEmpty() }
                                 .map { Field(it.removePrefix("*"), secret = it.startsWith("*")) }
-                            editing = Item(UUID.randomUUID().toString(), type, "", if (folder in d.folders) folder else "General", fields)
+                            editing = Item(UUID.randomUUID().toString(), type, "", if (cwd in d.folders) cwd else "General", fields)
                             dialog = ""
                         })
                 }
@@ -649,6 +618,8 @@ class MainActivity : ComponentActivity() {
     private fun Attachments(item: Item, edit: Boolean, change: (List<Att>) -> Unit) {
         var msg by remember { mutableStateOf("") }
         var draft by remember { mutableStateOf<Att?>(null) }
+        var save by remember { mutableStateOf<Att?>(null) }
+        save?.let { f -> Confirm("Save an unprotected copy to Downloads?", "Download", { download(f); save = null }) { save = null } }
         val files by rememberUpdatedState(item.files)
         LaunchedEffect(picked) {
             val uri = picked ?: return@LaunchedEffect
@@ -671,6 +642,7 @@ class MainActivity : ComponentActivity() {
                         Text(f.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text("$format · ${readable(size)}", style = MaterialTheme.typography.bodySmall)
                     }
+                    IconButton({ save = f }) { Icon(Icons.Rounded.Download, "Download") }
                     if (edit && f.type.startsWith("text/")) IconButton({ draft = f }) { Icon(Icons.Rounded.Edit, "Edit text") }
                     if (edit) IconButton({ change(item.files - f) }) { Icon(Icons.Rounded.Close, "Remove file") }
                 }
@@ -771,12 +743,21 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Bin(d: Data, commit: (Data) -> Unit, close: () -> Unit) {
         var doomed by remember { mutableStateOf(listOf<Item>()) }
+        var purge by remember { mutableStateOf<String?>(null) }
         fun restore(list: List<Item>) = commit(d.copy(folders = (d.folders + list.map { it.folder }).distinct(),
-            items = d.items + list.map { it.copy(deletedAt = 0) }, bin = d.bin - list.toSet()))
+            items = d.items + list.map { it.copy(deletedAt = 0) }, bin = d.bin - list.toSet(), gone = d.gone - list.flatMap { parents(it.folder) }.toSet()))
         ModalBottomSheet(close) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), Arrangement.spacedBy(8.dp)) {
                 Text("Recycle bin", style = MaterialTheme.typography.titleLarge)
-                Text(if (d.bin.isEmpty()) "The bin is empty." else "Deleted for good after 30 days.")
+                Text(if (d.bin.isEmpty() && d.gone.isEmpty()) "The bin is empty." else "Deleted for good after 30 days.")
+                d.gone.keys.filter { it.substringBeforeLast('/', "") !in d.gone.keys }.forEach { p ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Avatar(Icons.Rounded.Folder)
+                        Text(p, Modifier.weight(1f).padding(start = 12.dp))
+                        IconButton({ commit(d.restoreFolder(p)) }) { Icon(Icons.Rounded.Restore, "Restore folder") }
+                        IconButton({ purge = p }) { Icon(Icons.Rounded.DeleteForever, "Delete folder for ever") }
+                    }
+                }
                 d.bin.groupBy { it.folder }.forEach { (folder, list) ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(folder, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
@@ -786,7 +767,7 @@ class MainActivity : ComponentActivity() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Avatar(icon(i.type))
                             Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                                Text(i.title, maxLines = 1)
+                                Text(if (locked(d, i.folder)) "Protected item" else i.title, maxLines = 1)
                                 Text("${30 - (System.currentTimeMillis() - i.deletedAt) / 86_400_000} days left", style = MaterialTheme.typography.bodySmall)
                             }
                             IconButton({ restore(listOf(i)) }) { Icon(Icons.Rounded.Restore, "Restore") }
@@ -794,13 +775,224 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                if (d.bin.isNotEmpty()) Button({ doomed = d.bin }, Modifier.fillMaxWidth(), colors = violet()) { Text("Empty recycle bin") }
+                if (d.bin.isNotEmpty() || d.gone.isNotEmpty()) Button({ if (d.bin.isEmpty()) commit(d.copy(gone = emptyMap())) else doomed = d.bin }, Modifier.fillMaxWidth(), colors = violet()) { Text("Empty recycle bin") }
             }
         }
+        purge?.let { p ->
+            Confirm("Delete this folder and its items for ever?", "Delete", {
+                commit(d.copy(gone = d.gone.filterKeys { !under(it, p) }, bin = d.bin.filterNot { under(it.folder, p) }))
+                purge = null
+            }) { purge = null }
+        }
         if (doomed.isNotEmpty()) Confirm("Delete ${doomed.size} item(s) for ever?", "Delete", {
-            commit(d.copy(bin = d.bin - doomed.toSet()))
+            commit(d.copy(bin = d.bin - doomed.toSet(), gone = if (doomed === d.bin) emptyMap() else d.gone))
             doomed = emptyList()
         }) { doomed = emptyList() }
+    }
+
+    private fun loadSettings() {
+        light = ui.getBoolean("light", false)
+        folderView = ui.getBoolean("folders", true)
+        minutes = ui.getInt("min", 1)
+        clipSeconds = ui.getInt("clip", 30)
+        inDisplay = ui.getBoolean("indisplay", !packageManager.hasSystemFeature("android.hardware.biometrics.face"))
+    }
+
+    private fun applySettings(json: String) {
+        if (json.isEmpty()) return
+        val j = JSONObject(json)
+        val e = ui.edit()
+        j.keys().forEach { k ->
+            val v = j.get(k)
+            if (v is Boolean) e.putBoolean(k, v) else if (v is Int) e.putInt(k, v)
+        }
+        e.apply()
+        loadSettings()
+    }
+
+    private fun download(f: Att) {
+        if (Build.VERSION.SDK_INT < 29) return toast("Download needs Android 10 or newer")
+        val ok = runCatching {
+            val values = android.content.ContentValues().apply { put("_display_name", f.name); put("mime_type", f.type) }
+            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+            contentResolver.openOutputStream(uri)!!.use { it.write(vault.readFile(f.id)) }
+        }.isSuccess
+        toast(if (ok) "Saved to Downloads" else "Could not save the file")
+    }
+
+    private fun locked(d: Data, path: String) = d.locks.keys.any { under(path, it) && it !in opened }
+
+    @Composable
+    private fun Dots(options: List<Pair<String, () -> Unit>>) {
+        var on by remember { mutableStateOf(false) }
+        Box {
+            IconButton({ on = true }) { Icon(Icons.Rounded.MoreVert, "More") }
+            DropdownMenu(on, { on = false }) {
+                options.forEach { (name, action) -> DropdownMenuItem({ Text(name) }, { on = false; action() }) }
+            }
+        }
+    }
+
+    @Composable
+    private fun Ask(title: String, secret: Boolean, close: () -> Unit, ok: (String) -> Boolean) {
+        var value by remember { mutableStateOf("") }
+        var bad by remember { mutableStateOf(false) }
+        AlertDialog(close, { TextButton({ bad = !ok(value) }) { Text("OK") } },
+            dismissButton = { TextButton(close) { Text("Cancel") } }, title = { Text(title) }, text = {
+                Column {
+                    Input(value, { value = it }, singleLine = true,
+                        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
+                    if (bad) Text(if (secret) "Wrong or too short" else "Name not allowed", color = MaterialTheme.colorScheme.error)
+                }
+            })
+    }
+
+    @Composable
+    private fun Entry(key: String, image: ImageVector, title: String, sub: String, pinned: Boolean,
+                      menu: List<Pair<String, () -> Unit>>, tap: () -> Unit) {
+        fun toggle() { sel = if (key in sel) sel - key else sel + key }
+        Card(Modifier.fillMaxWidth().combinedClickable(onLongClick = { toggle() }) { if (sel.isEmpty()) tap() else toggle() }) {
+            Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Avatar(if (key in sel) Icons.Rounded.Check else image)
+                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                    Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(sub, style = MaterialTheme.typography.bodySmall)
+                }
+                if (pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.size(16.dp))
+                if (sel.isEmpty()) Dots(menu)
+            }
+        }
+    }
+
+    @Composable
+    private fun Browser(d: Data, query: String, commit: (Data) -> Unit, open: (Item) -> Unit) {
+        var moving by remember { mutableStateOf(setOf<String>()) }
+        var killing by remember { mutableStateOf(setOf<String>()) }
+        var newIn by remember { mutableStateOf<String?>(null) }
+        var setFor by remember { mutableStateOf<String?>(null) }
+        var ask by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+        // Folder keys start with "F:", item keys are ids
+        fun roots(keys: Set<String>) = keys.filter { it.startsWith("F:") }.map { it.drop(2) }
+        fun guard(keys: Set<String>, action: () -> Unit) {
+            val lock = d.locks.keys.firstOrNull { l -> l !in opened && roots(keys).any { under(l, it) || under(it, l) } }
+            if (lock == null) action() else ask = lock to { guard(keys, action) }
+        }
+        fun enter(path: String) {
+            val lock = d.locks.keys.firstOrNull { under(path, it) && it !in opened }
+            if (lock == null) cwd = path else ask = lock to { enter(path) }
+        }
+        fun pin(keys: Set<String>) {
+            val ids = keys.map { it.removePrefix("F:") }.toSet()
+            commit(d.copy(pins = if (d.pins.containsAll(ids)) d.pins - ids else d.pins + ids))
+            sel = emptySet()
+        }
+        fun folderMenu(p: String): List<Pair<String, () -> Unit>> {
+            val k = setOf("F:$p")
+            val list = mutableListOf<Pair<String, () -> Unit>>(
+                (if (p in d.pins) "Unpin" else "Pin") to { pin(k) },
+                "New folder inside" to { guard(k) { newIn = p } },
+                (if (p in d.locks) "Remove password" else "Set password") to {
+                    if (p in d.locks) ask = p to { commit(d.copy(locks = d.locks - p)) } else setFor = p
+                })
+            if (p != "General") {
+                list.add("Move" to { guard(k) { moving = k } })
+                list.add("Delete" to { guard(k) { killing = k } })
+            }
+            return list
+        }
+
+        val favs = cwd == "*"
+        val flat = !folderView || query.isNotEmpty() || favs
+        val folders = if (flat) emptyList() else d.folders.flatMap { parents(it) }.distinct()
+            .filter { it.substringBeforeLast('/', "") == cwd }.sortedWith(compareBy({ it !in d.pins }, { it.lowercase() }))
+        val shown = d.items.filter { i ->
+            !locked(d, i.folder) && i.title.contains(query, true) &&
+                (if (favs) i.fav else if (flat) cwd == "" || under(i.folder, cwd) else i.folder == cwd)
+        }.sortedWith(compareBy({ it.id !in d.pins }, { it.title.lowercase() }))
+
+        if (sel.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("${sel.size} selected", Modifier.weight(1f))
+            IconButton({ pin(sel) }) { Icon(Icons.Rounded.PushPin, "Pin") }
+            IconButton({ guard(sel) { moving = sel } }) { Icon(Icons.Rounded.DriveFileMove, "Move") }
+            IconButton({ guard(sel) { killing = sel } }) { Icon(Icons.Rounded.Delete, "Delete") }
+            IconButton({ sel = emptySet() }) { Icon(Icons.Rounded.Close, "Cancel") }
+        } else Row(verticalAlignment = Alignment.CenterVertically) {
+            if (cwd != "") IconButton({ cwd = cwd.substringBeforeLast('/', "") }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            Text(if (favs) "Favourites" else cwd.ifEmpty { "All folders" }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            IconButton({ cwd = "*" }) { Icon(Icons.Rounded.Star, "Favourites") }
+            if (!favs) Dots(if (cwd == "") listOf("New folder" to { newIn = "" }) else folderMenu(cwd))
+        }
+        if (!folderView) Chips(listOf("All") + d.folders, cwd.ifEmpty { "All" }) { if (it == "All") cwd = "" else enter(it) }
+        if (folders.isEmpty() && shown.isEmpty()) Text("Nothing here yet.")
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
+            items(folders) { p ->
+                Entry("F:$p", if (p in d.locks) Icons.Rounded.Lock else Icons.Rounded.Folder, p.substringAfterLast('/'),
+                    if (locked(d, p)) "Protected" else "${d.items.count { under(it.folder, p) }} items", p in d.pins, folderMenu(p)) { enter(p) }
+            }
+            items(shown, key = { it.id }) { i ->
+                Entry(i.id, icon(i.type), i.title, "${i.type} · ${i.folder}", i.id in d.pins, listOf(
+                    (if (i.id in d.pins) "Unpin" else "Pin") to { pin(setOf(i.id)) },
+                    (if (i.fav) "Remove favourite" else "Add favourite") to {
+                        commit(d.copy(items = d.items.map { if (it.id == i.id) it.copy(fav = !it.fav) else it }))
+                    },
+                    "Copy secret" to { i.fields.firstOrNull { it.secret && it.value.isNotEmpty() }?.let { copy(it.value) } ?: Unit },
+                    "Move" to { moving = setOf(i.id) },
+                    "Delete" to { killing = setOf(i.id) })) { open(i) }
+            }
+        }
+
+        if (killing.isNotEmpty()) Confirm("Move ${killing.size} to the Recycle bin?", "Move", {
+            commit(d.delete(roots(killing), killing))
+            if (roots(killing).any { under(cwd, it) }) cwd = ""
+            killing = emptySet()
+            sel = emptySet()
+        }) { killing = emptySet() }
+        if (moving.isNotEmpty()) {
+            val from = roots(moving)
+            val targets = (listOf("") + d.folders).filter { t ->
+                !locked(d, t) && from.none { under(t, it) } && (t != "" || moving.all { it.startsWith("F:") })
+            }
+            AlertDialog({ moving = emptySet() }, {}, title = { Text("Move to") }, text = {
+                LazyColumn {
+                    items(targets) { t ->
+                        TextButton({
+                            commit(d.move(from, moving, t))
+                            moving = emptySet()
+                            sel = emptySet()
+                            cwd = ""
+                        }) { Text(t.ifEmpty { "Top level" }) }
+                    }
+                }
+            })
+        }
+        newIn?.let { parent ->
+            Ask("New folder", false, { newIn = null }) { typed ->
+                val n = typed.trim()
+                val path = if (parent.isEmpty()) n else "$parent/$n"
+                if (n.isEmpty() || "/" in n || n == "All" || n == "*" || path in d.folders) false
+                else { commit(d.copy(folders = d.folders + path, gone = d.gone - path)); newIn = null; true }
+            }
+        }
+        setFor?.let { p ->
+            Ask("Folder password (4+ characters)", true, { setFor = null }) { pw ->
+                if (pw.length < 4) false
+                else {
+                    commit(d.copy(locks = d.locks + (p to vault.makeLock(pw))))
+                    opened = opened - p
+                    if (under(cwd, p)) cwd = p.substringBeforeLast('/', "")
+                    setFor = null
+                    true
+                }
+            }
+        }
+        ask?.let { (p, then) ->
+            Ask("Password for ${p.substringAfterLast('/')}", true, { ask = null }) { pw ->
+                val lock = d.locks[p]
+                if (lock != null && !vault.checkLock(pw, lock)) false
+                else { opened = opened + p; ask = null; then(); true }
+            }
+        }
     }
 
     @Composable
@@ -819,7 +1011,7 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         try {
                             if (export) {
-                                outgoing = withContext(Dispatchers.IO) { File(cacheDir, "out.kyr").also { vault.exportBackup(d, pass, it) } }
+                                outgoing = withContext(Dispatchers.IO) { File(cacheDir, "out.kyr").also { vault.exportBackup(d.copy(settings = JSONObject(ui.all - "indisplay").toString()), pass, it) } }
                                 pickedAt = SystemClock.elapsedRealtime()
                                 saver.launch("Keyora-${java.time.LocalDate.now()}.kyr")
                             } else {
