@@ -7,14 +7,16 @@ import android.util.AtomicFile
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
+import java.io.*
+import java.util.UUID
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.*
 import javax.crypto.spec.*
 
 data class Field(val label: String, val value: String = "", val secret: Boolean = false)
-data class Item(val id: String, val type: String, val title: String, val folder: String, val fields: List<Field>, val fav: Boolean = false)
+data class Item(val id: String, val type: String, val title: String, val folder: String, val fields: List<Field>, val fav: Boolean = false, val files: List<Att> = emptyList())
+data class Att(val id: String, val name: String, val type: String)
 data class Data(val folders: List<String>, val items: List<Item>)
 
 class Vault(ctx: Context) {
@@ -22,6 +24,7 @@ class Vault(ctx: Context) {
     private val file = AtomicFile(File(ctx.filesDir, "vault.bin"))
     private val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private var key: SecretKey? = null
+    private val dir = File(ctx.filesDir, "att").apply { mkdirs() }
 
     val isSetUp get() = prefs.contains("pin")
     val hasFinger get() = prefs.contains("bio")
@@ -94,20 +97,41 @@ class Vault(ctx: Context) {
         } else if (info.isInsideSecureHardware) "Hardware-backed" else "Software only"
     }.getOrDefault("Could not check")
 
-    // .kyr file: "KEYORA" + version, 16-byte salt, 12-byte IV, AES-256-GCM data
-    private val magic = "KEYORA".toByteArray() + byteArrayOf(1)
-    fun exportBackup(d: Data, password: String): ByteArray {
+    // .kyr v2: "KEYORA", version, salt, then separately encrypted records (data, then each attachment)
+    private val magic = "KEYORA".toByteArray()
+    fun exportBackup(d: Data, password: String, target: File) {
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        return magic + salt + seal(pinKey(password, salt, 600_000), toJson(d).toByteArray())
+        val k = pinKey(password, salt, 600_000)
+        DataOutputStream(target.outputStream().buffered()).use { out ->
+            out.write(magic); out.write(2); out.write(salt)
+            fun record(b: ByteArray) { val s = seal(k, b); out.writeInt(s.size); out.write(s) }
+            record(toJson(d).toByteArray())
+            d.items.flatMap { it.files }.forEach { record(it.id.toByteArray() + readFile(it.id)) }
+        }
     }
-    fun readBackup(b: ByteArray, password: String): Data {
-        require(b.size > 51 && b.copyOf(7).contentEquals(magic))
-        return fromJson(String(open(pinKey(password, b.copyOfRange(7, 23), 600_000), b.copyOfRange(23, b.size))))
+    fun readBackup(source: File, password: String): Data = DataInputStream(source.inputStream().buffered()).use { input ->
+        val head = ByteArray(7).also { input.readFully(it) }
+        require(head.copyOf(6).contentEquals(magic))
+        val salt = ByteArray(16).also { input.readFully(it) }
+        val k = pinKey(password, salt, 600_000)
+        if (head[6].toInt() == 1) return@use fromJson(String(open(k, input.readBytes())))
+        fun record(): ByteArray {
+            val n = input.readInt()
+            require(n in 28..50_000_000)
+            return open(k, ByteArray(n).also { input.readFully(it) })
+        }
+        val d = fromJson(String(record()))
+        repeat(d.items.sumOf { it.files.size }) { val r = record(); writeFile(String(r, 0, 36), r.copyOfRange(36, r.size)) }
+        d
     }
+
+    private fun path(id: String) = File(dir, UUID.fromString(id).toString())
+    fun writeFile(id: String, b: ByteArray) = path(id).writeBytes(seal(key!!, b))
+    fun readFile(id: String) = open(key!!, path(id).readBytes())
 
     private fun toJson(d: Data): String {
         val items = d.items.map { i ->
-            JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder).put("fav", i.fav)
+            JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder).put("fav", i.fav).put("files", JSONArray(i.files.map { JSONObject().put("i", it.id).put("n", it.name).put("t", it.type) }))
                 .put("fields", JSONArray(i.fields.map { JSONObject().put("l", it.label).put("v", it.value).put("s", it.secret) }))
         }
         return JSONObject().put("folders", JSONArray(d.folders)).put("items", JSONArray(items)).toString()
@@ -117,6 +141,8 @@ class Vault(ctx: Context) {
         val bytes = seal(key!!, toJson(d).toByteArray())
         val out = file.startWrite()
         try { out.write(bytes); file.finishWrite(out) } catch (e: Exception) { file.failWrite(out); throw e }
+        val keep = d.items.flatMap { i -> i.files.map { it.id } }.toSet()
+        dir.listFiles()?.filter { it.name !in keep }?.forEach { it.delete() }
     }
 
     fun load() = fromJson(String(open(key!!, file.readFully())))
@@ -127,7 +153,8 @@ class Vault(ctx: Context) {
         val f = j.getJSONArray("folders")
         return Data((0 until f.length()).map { f.getString(it) }, j.getJSONArray("items").objects().map { i ->
             Item(i.getString("id"), i.getString("type"), i.getString("title"), i.getString("folder"),
-                i.getJSONArray("fields").objects().map { Field(it.getString("l"), it.getString("v"), it.getBoolean("s")) }, i.optBoolean("fav"))
+                i.getJSONArray("fields").objects().map { Field(it.getString("l"), it.getString("v"), it.getBoolean("s")) }, i.optBoolean("fav"),
+                i.optJSONArray("files")?.objects()?.map { Att(it.getString("i"), it.getString("n"), it.getString("t")) } ?: emptyList())
         })
     }
 }

@@ -8,6 +8,15 @@ import android.hardware.fingerprint.FingerprintManager
 import android.os.*
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import android.widget.Toast
+import android.net.Uri
+import androidx.compose.foundation.pager.*
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import java.io.File
 import androidx.activity.SystemBarStyle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -49,14 +58,20 @@ private val Cyan = Color(0xFF13D9E8)
 private val InputBg = Color(0xFF1C1C2B)
 private val Line = Color(0xFF29293B)
 private val Muted = Color(0xFF9999B5)
-private val scheme = darkColorScheme(primary = Neon, onPrimary = Color.White, primaryContainer = InputBg,
+private val lightScheme = lightColorScheme(primary = Violet, onPrimary = Color.White, primaryContainer = Color(0xFFE9DEFF),
+    secondary = Color(0xFF00707A), secondaryContainer = Color(0xFFECEAF6), onSecondaryContainer = Color(0xFF1A1A2A),
+    tertiaryContainer = Color(0xFFDCD4FF), background = Color(0xFFF8F7FD), surface = Color(0xFFF8F7FD),
+    surfaceContainerLow = Color.White, surfaceContainerHigh = Color.White, surfaceContainerHighest = Color.White,
+    outlineVariant = Color(0xFFD8D6E6), error = Color(0xFFC4213F))
+private val scheme = darkColorScheme(tertiaryContainer = Color(0xFF253B80), primary = Neon, onPrimary = Color.White, primaryContainer = InputBg,
     secondary = Cyan, secondaryContainer = InputBg, onSecondaryContainer = Color(0xFFD8DCEB),
     background = Obsidian, surface = Obsidian, onBackground = Color(0xFFF5F5FF), onSurface = Color(0xFFF5F5FF),
     onSurfaceVariant = Color(0xFFB9B9CD), surfaceContainerLow = Color(0xFF191927), surfaceContainerHigh = Color(0xFF191927),
     surfaceContainerHighest = Color(0xFF141421), outline = Muted, outlineVariant = Line, error = Color(0xFFFF5370))
 
 private val emoji = mapOf("Login" to "🔑", "Card" to "💳", "Bank" to "🏦", "Identity" to "🪪",
-    "Wi-Fi" to "📶", "Secure note" to "📝", "Custom" to "🧩")
+    "Wi-Fi" to "📶", "Secure note" to "📝", "Custom" to "🧩",
+    "API key" to "🔐", "Access token" to "🎫", "SSH key" to "💻", "Database" to "💾", "Env secrets" to "🔧", "Recovery codes" to "🆘")
 private val templates = mapOf(
     "Login" to "Username,*Password,Website,Notes",
     "Card" to "Cardholder,*Card number,Expiry,*CVV,*Card PIN",
@@ -64,6 +79,12 @@ private val templates = mapOf(
     "Identity" to "Full name,*ID number,Date of birth,Expiry",
     "Wi-Fi" to "Network name,*Password",
     "Secure note" to "Note",
+    "API key" to "Service,*API key,*Secret key,Client ID,Environment,Notes",
+    "Access token" to "Service,*Token,Scopes,Expiry",
+    "SSH key" to "Host,Username,*Private key,Public key,*Passphrase",
+    "Database" to "Host,Port,Database name,Username,*Password,*Connection string",
+    "Env secrets" to "Project,*Environment variables",
+    "Recovery codes" to "Service,*Codes",
     "Custom" to "")
 private val charSets = listOf("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz", "0123456789", "!@#$%^&*-_=+?")
 
@@ -86,10 +107,30 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
         window.setFlags(FLAG_SECURE, FLAG_SECURE)
         vault = Vault(this)
+        light = ui.getBoolean("light", false)
+        folderView = ui.getBoolean("folders", true)
+        minutes = ui.getInt("min", 1)
         setContent {
-            MaterialTheme(scheme) {
+            LaunchedEffect(light) {
+                val bars = if (light) SystemBarStyle.light(0, 0) else SystemBarStyle.dark(0)
+                enableEdgeToEdge(bars, bars)
+            }
+            LaunchedEffect(data != null) {
+                lastTouch = SystemClock.elapsedRealtime()
+                while (data != null) {
+                    delay(1000)
+                    if (SystemClock.elapsedRealtime() - lastTouch > minutes * 60_000L) lock()
+                }
+            }
+            MaterialTheme(if (light) lightScheme else scheme) {
                 Surface(Modifier.fillMaxSize()) {
-                    Box(Modifier.safeDrawingPadding()) { Crossfade(data != null, animationSpec = tween(350), label = "lock") { unlocked -> if (!unlocked) LockScreen() else data?.let { Home(it) } } }
+                    Box(Modifier.safeDrawingPadding()) { Crossfade(data != null, animationSpec = tween(350), label = "lock") { unlocked -> if (!unlocked) LockScreen() else data?.let { Home(it) } }
+                        viewing?.let { f ->
+                            Surface(Modifier.fillMaxSize()) {
+                                Viewer(f.name, f.type, remember(f) { vault.readFile(f.id) }, { lastTouch = SystemClock.elapsedRealtime() }) { viewing = null }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -97,26 +138,41 @@ class MainActivity : ComponentActivity() {
     override fun onResume() { super.onResume(); resumed = true }
     override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) lock() }
 
-    private var outgoing: ByteArray? = null
-    private var incoming by mutableStateOf<ByteArray?>(null)
+    private var outgoing: File? = null
+    private var incoming by mutableStateOf<File?>(null)
     private var pickedAt = 0L // non-zero while the file picker is open
+    private var picked by mutableStateOf<Uri?>(null)
+    private var viewing by mutableStateOf<Att?>(null)
+    private var light by mutableStateOf(false)
+    private var folderView by mutableStateOf(true)
+    private var minutes by mutableStateOf(1)
+    private var lastTouch = 0L
+    private val ui by lazy { getSharedPreferences("ui", 0) }
+    override fun onUserInteraction() { super.onUserInteraction(); lastTouch = SystemClock.elapsedRealtime() }
+    private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        pickerClosed()
+        if (data != null) picked = uri
+    }
 
-    private fun lock() { cancel?.cancel(); vault.lock(); data = null }
+    private fun lock() { cancel?.cancel(); viewing = null; picked = null; vault.lock(); data = null }
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
-    private fun pickerClosed() { if (SystemClock.elapsedRealtime() - pickedAt > 60_000) lock(); pickedAt = 0 }
+    private fun pickerClosed() { if (SystemClock.elapsedRealtime() - pickedAt > minutes * 60_000L) lock(); pickedAt = 0; lastTouch = SystemClock.elapsedRealtime() }
 
     private val saver = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         pickerClosed()
         val bytes = outgoing
         outgoing = null
         if (uri != null && bytes != null) {
-            val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(bytes) } }.isSuccess
+            val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { out -> bytes.inputStream().use { it.copyTo(out) } } }.isSuccess
+            bytes.delete()
             toast(if (ok) "Backup saved" else "Could not save backup")
         }
     }
     private val opener = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         pickerClosed()
-        if (uri != null) incoming = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytes() } }.getOrNull()
+        if (uri != null) incoming = runCatching {
+            File(cacheDir, "in.kyr").also { f -> contentResolver.openInputStream(uri)!!.use { input -> f.outputStream().use { input.copyTo(it) } } }
+        }.getOrNull()
     }
 
     private fun finger(enable: Boolean, msg: (String) -> Unit) {
@@ -177,11 +233,11 @@ class MainActivity : ComponentActivity() {
                 else vault.lock()
             }
         }
-        Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Obsidian, Obsidian, Color(0xFF253B80)))).verticalScroll(rememberScrollState()).padding(24.dp),
+        Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.tertiaryContainer))).verticalScroll(rememberScrollState()).padding(24.dp),
             Arrangement.spacedBy(14.dp, Alignment.CenterVertically), Alignment.CenterHorizontally) {
             Image(painterResource(R.drawable.logo), "Keyora logo", Modifier.size(112.dp).clip(RoundedCornerShape(26.dp)))
             Text("Keyora", style = MaterialTheme.typography.headlineLarge)
-            Text("DarkWorld – Your Keys. Our Secret.", color = Cyan)
+            Text("DarkWorld – Your Keys. Our Secret.", color = MaterialTheme.colorScheme.secondary)
             Text(if (!isNew) "Welcome back" else if (first.isEmpty()) "Create your PIN" else "Confirm your PIN",
                 style = MaterialTheme.typography.headlineMedium)
             Text(if (busy) "Please wait…" else if (pin.isEmpty()) "Enter 6 to 12 digits" else "●  ".repeat(pin.length))
@@ -214,7 +270,6 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Home(d: Data) {
-        var tab by remember { mutableStateOf(0) }
         var query by remember { mutableStateOf("") }
         var folder by remember { mutableStateOf("All") }
         var editing by remember { mutableStateOf<Item?>(null) }
@@ -222,101 +277,132 @@ class MainActivity : ComponentActivity() {
         var name by remember { mutableStateOf("") }
         var status by remember { mutableStateOf("") }
         var hasFinger by remember { mutableStateOf(vault.hasFinger) }
+        val pager = rememberPagerState { 3 }
+        val scope = rememberCoroutineScope()
         val favs = "★ Favourites"
         fun commit(n: Data) { vault.save(n); data = n }
+        fun inside(i: Item, f: String) = f == "All" || (f == favs && i.fav) || i.folder == f
 
-        val current = editing
-        if (current != null) {
-            AnimatedVisibility(remember { MutableTransitionState(false).apply { targetState = true } }, enter = fadeIn() + slideInVertically { it / 8 }) { Editor(current, d.folders, d.items.any { it.id == current.id }) { result, delete ->
+        AnimatedContent(editing, label = "editor", contentKey = { it != null }, transitionSpec = {
+            (fadeIn(tween(250)) + slideInVertically(tween(300)) { if (targetState != null) it / 10 else 0 }) togetherWith fadeOut(tween(150))
+        }) { current ->
+            if (current != null) Editor(current, d.folders, d.items.any { it.id == current.id }) { result, delete ->
                 if (result != null) {
                     val others = d.items.filter { it.id != result.id }
                     commit(d.copy(items = if (delete) others else others + result))
                 }
                 editing = null
-            } }
-            return
-        }
-        Scaffold(
-            bottomBar = { NavPill(tab) { tab = it } },
-            floatingActionButton = {
-                if (tab == 0) ExtendedFloatingActionButton(text = { Text("Add") },
-                    icon = { Icon(Icons.Default.Add, null) }, containerColor = Violet, contentColor = Color.White, onClick = { dialog = "add" })
-            }
-        ) { pad ->
-            Column(Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp), Arrangement.spacedBy(12.dp)) {
-                Text(listOf("Keyora", "Generator", "Settings")[tab], style = MaterialTheme.typography.headlineLarge)
-                AnimatedContent(tab, label = "tab", transitionSpec = {
-                    val side = if (targetState > initialState) 1 else -1
-                    (slideInHorizontally { it * side } + fadeIn()) togetherWith (slideOutHorizontally { -it * side } + fadeOut())
-                }) { page -> Column(if (page == 0) Modifier else Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(12.dp)) { when (page) {
-                    0 -> {
-                        Input(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
-                            placeholder = { Text("Search ${d.items.size} items") }, leadingIcon = { Icon(Icons.Default.Search, null) })
-                        Chips(listOf("All", favs) + d.folders + "+ Folder", folder) { if (it == "+ Folder") dialog = "folder" else folder = it }
-                        if (folder in d.folders && folder != "General") TextButton({ dialog = "remove" }) { Text("Delete this folder") }
-                        val list = d.items.filter {
-                            (folder == "All" || (folder == favs && it.fav) || it.folder == folder) && it.title.contains(query, true)
-                        }.sortedBy { it.title.lowercase() }
-                        if (list.isEmpty()) Text("Nothing here yet. Tap Add to save something.")
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
-                            items(list, key = { it.id }) { item ->
-                                Card(onClick = { editing = item }, modifier = Modifier.animateItem().fillMaxWidth()) {
-                                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Surface(Modifier.size(44.dp), CircleShape, MaterialTheme.colorScheme.primaryContainer) {
-                                            Box(contentAlignment = Alignment.Center) { Text(emoji[item.type] ?: "🧩") }
-                                        }
-                                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                                            Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                                            Text("${item.type} · ${item.folder}", style = MaterialTheme.typography.bodySmall)
-                                        }
-                                        item.fields.firstOrNull { it.secret && it.value.isNotEmpty() }?.let { f ->
-                                            TextButton({ copy(f.value) }) { Text("Copy") }
-                                        }
-                                        IconButton({ commit(d.copy(items = d.items.map { if (it.id == item.id) it.copy(fav = !it.fav) else it })) }) {
-                                            Icon(Icons.Default.Star, "Favourite",
-                                                tint = if (item.fav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
+            } else Scaffold(
+                bottomBar = {
+                    NavPill({ pager.currentPage + pager.currentPageOffsetFraction }) {
+                        scope.launch { pager.animateScrollToPage(it, animationSpec = tween(350, easing = FastOutSlowInEasing)) }
+                    }
+                },
+                floatingActionButton = {
+                    AnimatedVisibility(pager.currentPage == 0, enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut()) {
+                        ExtendedFloatingActionButton(text = { Text("Add") }, icon = { Icon(Icons.Default.Add, null) },
+                            containerColor = Violet, contentColor = Color.White, onClick = { dialog = "add" })
+                    }
+                }
+            ) { pad ->
+                BackHandler(folderView && folder != "All" && pager.currentPage == 0) { folder = "All" }
+                HorizontalPager(pager, Modifier.fillMaxSize().padding(pad)) { page ->
+                    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)
+                        .then(if (page == 0) Modifier else Modifier.verticalScroll(rememberScrollState())), Arrangement.spacedBy(12.dp)) {
+                        Text(listOf("Keyora", "Generator", "Settings")[page], style = MaterialTheme.typography.headlineLarge)
+                        when (page) {
+                            0 -> {
+                                Input(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
+                                    placeholder = { Text("Search ${d.items.size} items") }, leadingIcon = { Icon(Icons.Default.Search, null) })
+                                if (!folderView) Chips(listOf("All", favs) + d.folders + "+ Folder", folder) { if (it == "+ Folder") dialog = "folder" else folder = it }
+                                AnimatedContent(folder, label = "folder", transitionSpec = {
+                                    val side = if (targetState == "All") -1 else 1
+                                    (slideInHorizontally(tween(300)) { it * side / 3 } + fadeIn(tween(300))) togetherWith
+                                        (slideOutHorizontally(tween(300)) { -it * side / 3 } + fadeOut(tween(150)))
+                                }) { f ->
+                                    Column(Modifier.fillMaxSize(), Arrangement.spacedBy(8.dp)) {
+                                        if (folderView && f == "All" && query.isEmpty()) {
+                                            LazyVerticalGrid(GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
+                                                items(listOf(favs) + d.folders + "+ Folder") { tile ->
+                                                    val add = tile == "+ Folder"
+                                                    Card({ if (add) dialog = "folder" else folder = tile }) {
+                                                        Column(Modifier.fillMaxWidth().padding(16.dp), Arrangement.spacedBy(4.dp)) {
+                                                            Text(if (tile == favs) "⭐" else if (add) "➕" else "📁", style = MaterialTheme.typography.headlineMedium)
+                                                            Text(if (add) "New folder" else tile.removePrefix("★ "), style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                                                            Text(if (add) "" else "${d.items.count { inside(it, tile) }} items", style = MaterialTheme.typography.bodySmall)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            if (folderView && f != "All") Row(verticalAlignment = Alignment.CenterVertically) {
+                                                IconButton({ folder = "All" }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Folders") }
+                                                Text(f, style = MaterialTheme.typography.titleLarge)
+                                            }
+                                            if (f in d.folders && f != "General") TextButton({ dialog = "remove" }) { Text("Delete this folder") }
+                                            val list = d.items.filter { inside(it, f) && it.title.contains(query, true) }.sortedBy { it.title.lowercase() }
+                                            if (list.isEmpty()) Text("Nothing here yet. Tap Add to save something.")
+                                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
+                                                items(list, key = { it.id }) { item ->
+                                                    Card(onClick = { editing = item }, modifier = Modifier.animateItem().fillMaxWidth()) {
+                                                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                            Text(emoji[item.type] ?: "🧩", style = MaterialTheme.typography.headlineSmall)
+                                                            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                                                Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                                                                Text("${item.type} · ${item.folder}", style = MaterialTheme.typography.bodySmall)
+                                                            }
+                                                            item.fields.firstOrNull { it.secret && it.value.isNotEmpty() }?.let { s ->
+                                                                TextButton({ copy(s.value) }) { Text("Copy") }
+                                                            }
+                                                            IconButton({ commit(d.copy(items = d.items.map { if (it.id == item.id) it.copy(fav = !it.fav) else it })) }) {
+                                                                Icon(Icons.Default.Star, "Favourite", tint = if (item.fav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-                    1 -> Generator("Copy") { copy(it) }
-                    else -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Fingerprint unlock", Modifier.weight(1f))
-                            Switch(hasFinger, colors = SwitchDefaults.colors(checkedTrackColor = Violet, uncheckedTrackColor = Color(0xFF39394A)), onCheckedChange = { on ->
-                                if (on) finger(true) { status = it; hasFinger = vault.hasFinger }
-                                else { vault.disableFinger(); hasFinger = false; status = "" }
-                            })
-                        }
-                        Text(status)
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), Arrangement.spacedBy(6.dp)) {
-                                Text("Security", style = MaterialTheme.typography.titleMedium)
-                                Text("Vault: AES-256-GCM")
-                                Text("PIN: PBKDF2-SHA256, 310,000 rounds")
-                                Text("Key protection: ${remember { vault.hardwareLevel() }}")
-                                Text("Internet permission: none")
-                            }
-                        }
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), Arrangement.spacedBy(8.dp)) {
-                                Text("Backup", style = MaterialTheme.typography.titleMedium)
-                                Text("Encrypted .kyr file")
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Button({ dialog = "export" }, colors = violet()) { Text("Export") }
-                                    OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); opener.launch(arrayOf("*/*")) }) { Text("Import") }
+                            1 -> Generator("Copy") { copy(it) }
+                            else -> {
+                                Toggle("Light mode", light) { light = it; ui.edit().putBoolean("light", it).apply() }
+                                Toggle("Show folders first", folderView) { folderView = it; folder = "All"; ui.edit().putBoolean("folders", it).apply() }
+                                Toggle("Fingerprint unlock", hasFinger) { on ->
+                                    if (on) finger(true) { status = it; hasFinger = vault.hasFinger }
+                                    else { vault.disableFinger(); hasFinger = false; status = "" }
                                 }
+                                if (status.isNotEmpty()) Text(status)
+                                Text("Auto-lock after $minutes min of inactivity")
+                                Slider(minutes.toFloat(), { minutes = it.roundToInt(); ui.edit().putInt("min", minutes).apply() },
+                                    valueRange = 1f..10f, steps = 8)
+                                Panel("Your vault") {
+                                    Text("${d.items.size} items · ${d.items.sumOf { it.files.size }} attachments")
+                                    d.folders.forEach { f -> Text("📁 $f: ${d.items.count { it.folder == f }}") }
+                                }
+                                Panel("Security") {
+                                    Text("Vault and files: AES-256-GCM")
+                                    Text("Key protection: ${remember { vault.hardwareLevel() }}")
+                                    Text("Internet permission: none")
+                                }
+                                Panel("Backup") {
+                                    Text("Encrypted .kyr file, attachments included")
+                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        Button({ dialog = "export" }, colors = violet()) { Text("Export") }
+                                        OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); opener.launch(arrayOf("*/*")) }) { Text("Import") }
+                                    }
+                                }
+                                Button({ lock() }, Modifier.fillMaxWidth(), colors = violet()) { Text("Lock now") }
                             }
                         }
-                        Button({ lock() }, Modifier.fillMaxWidth(), colors = violet()) { Text("Lock now") }
                     }
-                } } }
+                }
             }
         }
         if (dialog == "export") BackupDialog(d, true, { dialog = "" }) {}
-        if (incoming != null) BackupDialog(d, false, { incoming = null }) { other ->
+        if (incoming != null) BackupDialog(d, false, { incoming?.delete(); incoming = null }) { other ->
             val added = other.items.filter { o -> d.items.none { it.id == o.id } }
             commit(Data((d.folders + other.folders).distinct(), d.items + added))
             toast("Imported ${added.size} new items")
@@ -338,7 +424,7 @@ class MainActivity : ComponentActivity() {
         if (dialog == "folder") AlertDialog({ dialog = "" }, {
             TextButton({
                 val n = name.trim()
-                if (n.isNotEmpty() && n != "All" && n != favs && n !in d.folders) commit(d.copy(folders = d.folders + n))
+                if (n.isNotEmpty() && n != "All" && n != favs && n != "+ Folder" && n !in d.folders) commit(d.copy(folders = d.folders + n))
                 name = ""; dialog = ""
             }) { Text("Create") }
         }, title = { Text("New folder") }, text = { Input(name, { name = it }, singleLine = true) })
@@ -399,6 +485,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            Attachments(item, edit) { item = item.copy(files = it) }
             if (edit) {
                 Input(label, { label = it }, Modifier.fillMaxWidth(), label = { Text("New custom field name") })
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -459,30 +546,78 @@ class MainActivity : ComponentActivity() {
         singleLine: Boolean = false, shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(16.dp),
         visualTransformation: VisualTransformation = VisualTransformation.None,
         keyboardOptions: KeyboardOptions = KeyboardOptions.Default) =
-        OutlinedTextField(value, onChange, modifier, label = label, placeholder = placeholder, leadingIcon = leadingIcon,
+        OutlinedTextField(value, { lastTouch = SystemClock.elapsedRealtime(); onChange(it) }, modifier, label = label, placeholder = placeholder, leadingIcon = leadingIcon,
             trailingIcon = trailingIcon, singleLine = singleLine, shape = shape, visualTransformation = visualTransformation,
-            keyboardOptions = keyboardOptions, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Cyan,
-                focusedLabelColor = Cyan, cursorColor = Cyan, unfocusedBorderColor = Line,
-                focusedContainerColor = InputBg, unfocusedContainerColor = InputBg))
+            keyboardOptions = keyboardOptions, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = MaterialTheme.colorScheme.secondary,
+                focusedLabelColor = MaterialTheme.colorScheme.secondary, cursorColor = MaterialTheme.colorScheme.secondary, unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                focusedContainerColor = MaterialTheme.colorScheme.secondaryContainer, unfocusedContainerColor = MaterialTheme.colorScheme.secondaryContainer))
 
     @Composable
-    private fun NavPill(tab: Int, pick: (Int) -> Unit) {
+    private fun NavPill(position: () -> Float, pick: (Int) -> Unit) {
         val tabs = listOf("Vault" to Icons.Default.Lock, "Generator" to Icons.Default.Refresh, "Settings" to Icons.Default.Settings)
+        val colors = MaterialTheme.colorScheme
         BoxWithConstraints(Modifier.padding(16.dp).fillMaxWidth().height(68.dp).clip(CircleShape)
-            .background(Color(0xFF0D0D18)).border(1.dp, Line, CircleShape).padding(6.dp)) {
+            .background(colors.surfaceContainerLow).border(1.dp, colors.outlineVariant, CircleShape).padding(6.dp)) {
             val width = maxWidth / 3
-            val x by animateDpAsState(width * tab, spring(dampingRatio = 0.7f, stiffness = 400f), label = "pill")
-            Box(Modifier.offset(x = x).width(width).fillMaxHeight().clip(CircleShape)
-                .background(Brush.horizontalGradient(listOf(Violet, Neon))))
+            Box(Modifier.offset { IntOffset((width.toPx() * position()).roundToInt(), 0) }.width(width).fillMaxHeight()
+                .clip(CircleShape).background(Brush.horizontalGradient(listOf(Violet, Neon))))
             Row(Modifier.fillMaxSize()) {
                 tabs.forEachIndexed { i, (text, icon) ->
+                    val near = (1f - abs(position() - i)).coerceIn(0f, 1f)
+                    val tint = lerp(colors.onSurfaceVariant, Color.White, near)
                     Column(Modifier.weight(1f).fillMaxHeight().clip(CircleShape).clickable { pick(i) },
                         Arrangement.Center, Alignment.CenterHorizontally) {
-                        Icon(icon, null, tint = if (i == tab) Color.White else Muted)
-                        Text(text, color = if (i == tab) Color.White else Muted, style = MaterialTheme.typography.labelSmall)
+                        Icon(icon, null, Modifier.graphicsLayer(scaleX = 1f + 0.15f * near, scaleY = 1f + 0.15f * near), tint = tint)
+                        Text(text, color = tint, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun Toggle(text: String, on: Boolean, change: (Boolean) -> Unit) =
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(text, Modifier.weight(1f))
+            Switch(on, change, colors = SwitchDefaults.colors(checkedTrackColor = Violet))
+        }
+
+    @Composable
+    private fun Panel(title: String, content: @Composable ColumnScope.() -> Unit) =
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), Arrangement.spacedBy(8.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                content()
+            }
+        }
+
+    @Composable
+    private fun Attachments(item: Item, edit: Boolean, change: (List<Att>) -> Unit) {
+        var msg by remember { mutableStateOf("") }
+        val files by rememberUpdatedState(item.files)
+        LaunchedEffect(picked) {
+            val uri = picked ?: return@LaunchedEffect
+            try {
+                val added = withContext(Dispatchers.IO) { vault.attach(contentResolver, uri) }
+                change(files + added)
+                msg = ""
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { msg = e.message ?: "Could not add file" }
+            picked = null
+        }
+        if (edit || item.files.isNotEmpty()) Text("Attachments", style = MaterialTheme.typography.titleMedium)
+        item.files.forEach { f ->
+            Card({ viewing = f }, Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("📎 ${f.name}", Modifier.weight(1f).padding(16.dp), maxLines = 1)
+                    if (edit) IconButton({ change(item.files - f) }) { Icon(Icons.Default.Close, "Remove file") }
+                }
+            }
+        }
+        if (edit) {
+            OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); filePicker.launch(arrayOf("image/*", "application/pdf", "audio/*")) }) { Text("Attach file") }
+            Text("Image 5 MB · PDF 10 MB · Audio 4 MB", style = MaterialTheme.typography.bodySmall)
+            if (msg.isNotEmpty()) Text(msg, color = MaterialTheme.colorScheme.error)
         }
     }
 
@@ -502,7 +637,7 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         try {
                             if (export) {
-                                outgoing = withContext(Dispatchers.Default) { vault.exportBackup(d, pass) }
+                                outgoing = withContext(Dispatchers.IO) { File(cacheDir, "out.kyr").also { vault.exportBackup(d, pass, it) } }
                                 pickedAt = SystemClock.elapsedRealtime()
                                 saver.launch("Keyora-${java.time.LocalDate.now()}.kyr")
                             } else {
