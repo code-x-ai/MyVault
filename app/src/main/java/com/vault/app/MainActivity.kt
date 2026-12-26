@@ -8,6 +8,14 @@ import android.hardware.fingerprint.FingerprintManager
 import android.os.*
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import android.widget.Toast
+import androidx.activity.SystemBarStyle
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.res.painterResource
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -33,6 +41,19 @@ import java.security.SecureRandom
 import java.util.Collections
 import java.util.UUID
 import kotlin.math.log2
+
+private val Obsidian = Color(0xFF080812)
+private val Violet = Color(0xFF6425E8)
+private val Neon = Color(0xFFA855F7)
+private val Cyan = Color(0xFF13D9E8)
+private val InputBg = Color(0xFF1C1C2B)
+private val Line = Color(0xFF29293B)
+private val Muted = Color(0xFF9999B5)
+private val scheme = darkColorScheme(primary = Neon, onPrimary = Color.White, primaryContainer = InputBg,
+    secondary = Cyan, secondaryContainer = InputBg, onSecondaryContainer = Color(0xFFD8DCEB),
+    background = Obsidian, surface = Obsidian, onBackground = Color(0xFFF5F5FF), onSurface = Color(0xFFF5F5FF),
+    onSurfaceVariant = Color(0xFFB9B9CD), surfaceContainerLow = Color(0xFF191927), surfaceContainerHigh = Color(0xFF191927),
+    surfaceContainerHighest = Color(0xFF141421), outline = Muted, outlineVariant = Line, error = Color(0xFFFF5370))
 
 private val emoji = mapOf("Login" to "🔑", "Card" to "💳", "Bank" to "🏦", "Identity" to "🪪",
     "Wi-Fi" to "📶", "Secure note" to "📝", "Custom" to "🧩")
@@ -62,23 +83,41 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
         window.setFlags(FLAG_SECURE, FLAG_SECURE)
         vault = Vault(this)
         setContent {
-            val dark = isSystemInDarkTheme()
-            val colors = if (Build.VERSION.SDK_INT >= 31) {
-                if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
-            } else if (dark) darkColorScheme() else lightColorScheme()
-            MaterialTheme(colors) {
+            MaterialTheme(scheme) {
                 Surface(Modifier.fillMaxSize()) {
-                    Box(Modifier.safeDrawingPadding()) { data?.let { Home(it) } ?: LockScreen() }
+                    Box(Modifier.safeDrawingPadding()) { Crossfade(data != null, animationSpec = tween(350), label = "lock") { unlocked -> if (!unlocked) LockScreen() else data?.let { Home(it) } } }
                 }
             }
         }
     }
     override fun onResume() { super.onResume(); resumed = true }
-    override fun onStop() { super.onStop(); resumed = false; cancel?.cancel(); vault.lock(); data = null }
+    override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) lock() }
+
+    private var outgoing: ByteArray? = null
+    private var incoming by mutableStateOf<ByteArray?>(null)
+    private var pickedAt = 0L // non-zero while the file picker is open
+
+    private fun lock() { cancel?.cancel(); vault.lock(); data = null }
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    private fun pickerClosed() { if (SystemClock.elapsedRealtime() - pickedAt > 60_000) lock(); pickedAt = 0 }
+
+    private val saver = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        pickerClosed()
+        val bytes = outgoing
+        outgoing = null
+        if (uri != null && bytes != null) {
+            val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(bytes) } }.isSuccess
+            toast(if (ok) "Backup saved" else "Could not save backup")
+        }
+    }
+    private val opener = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        pickerClosed()
+        if (uri != null) incoming = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytes() } }.getOrNull()
+    }
 
     private fun finger(enable: Boolean, msg: (String) -> Unit) {
         val fm = getSystemService(FingerprintManager::class.java)
@@ -138,9 +177,11 @@ class MainActivity : ComponentActivity() {
                 else vault.lock()
             }
         }
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Obsidian, Obsidian, Color(0xFF253B80)))).verticalScroll(rememberScrollState()).padding(24.dp),
             Arrangement.spacedBy(14.dp, Alignment.CenterVertically), Alignment.CenterHorizontally) {
-            Icon(Icons.Default.Lock, null, Modifier.size(48.dp), MaterialTheme.colorScheme.primary)
+            Image(painterResource(R.drawable.logo), "Keyora logo", Modifier.size(112.dp).clip(RoundedCornerShape(26.dp)))
+            Text("Keyora", style = MaterialTheme.typography.headlineLarge)
+            Text("DarkWorld – Your Keys. Our Secret.", color = Cyan)
             Text(if (!isNew) "Welcome back" else if (first.isEmpty()) "Create your PIN" else "Confirm your PIN",
                 style = MaterialTheme.typography.headlineMedium)
             Text(if (busy) "Please wait…" else if (pin.isEmpty()) "Enter 6 to 12 digits" else "●  ".repeat(pin.length))
@@ -186,34 +227,30 @@ class MainActivity : ComponentActivity() {
 
         val current = editing
         if (current != null) {
-            Editor(current, d.folders, d.items.any { it.id == current.id }) { result, delete ->
+            AnimatedVisibility(remember { MutableTransitionState(false).apply { targetState = true } }, enter = fadeIn() + slideInVertically { it / 8 }) { Editor(current, d.folders, d.items.any { it.id == current.id }) { result, delete ->
                 if (result != null) {
                     val others = d.items.filter { it.id != result.id }
                     commit(d.copy(items = if (delete) others else others + result))
                 }
                 editing = null
-            }
+            } }
             return
         }
         Scaffold(
-            bottomBar = {
-                NavigationBar {
-                    listOf("Vault" to Icons.Default.Lock, "Generator" to Icons.Default.Refresh, "Settings" to Icons.Default.Settings)
-                        .forEachIndexed { i, (text, icon) ->
-                            NavigationBarItem(tab == i, { tab = i }, { Icon(icon, null) }, label = { Text(text) })
-                        }
-                }
-            },
+            bottomBar = { NavPill(tab) { tab = it } },
             floatingActionButton = {
                 if (tab == 0) ExtendedFloatingActionButton(text = { Text("Add") },
-                    icon = { Icon(Icons.Default.Add, null) }, onClick = { dialog = "add" })
+                    icon = { Icon(Icons.Default.Add, null) }, containerColor = Violet, contentColor = Color.White, onClick = { dialog = "add" })
             }
         ) { pad ->
             Column(Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp), Arrangement.spacedBy(12.dp)) {
-                Text(listOf("My Vault", "Generator", "Settings")[tab], style = MaterialTheme.typography.headlineLarge)
-                when (tab) {
+                Text(listOf("Keyora", "Generator", "Settings")[tab], style = MaterialTheme.typography.headlineLarge)
+                AnimatedContent(tab, label = "tab", transitionSpec = {
+                    val side = if (targetState > initialState) 1 else -1
+                    (slideInHorizontally { it * side } + fadeIn()) togetherWith (slideOutHorizontally { -it * side } + fadeOut())
+                }) { page -> Column(if (page == 0) Modifier else Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(12.dp)) { when (page) {
                     0 -> {
-                        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
+                        Input(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
                             placeholder = { Text("Search ${d.items.size} items") }, leadingIcon = { Icon(Icons.Default.Search, null) })
                         Chips(listOf("All", favs) + d.folders + "+ Folder", folder) { if (it == "+ Folder") dialog = "folder" else folder = it }
                         if (folder in d.folders && folder != "General") TextButton({ dialog = "remove" }) { Text("Delete this folder") }
@@ -223,7 +260,7 @@ class MainActivity : ComponentActivity() {
                         if (list.isEmpty()) Text("Nothing here yet. Tap Add to save something.")
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
                             items(list, key = { it.id }) { item ->
-                                Card(onClick = { editing = item }, modifier = Modifier.fillMaxWidth()) {
+                                Card(onClick = { editing = item }, modifier = Modifier.animateItem().fillMaxWidth()) {
                                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Surface(Modifier.size(44.dp), CircleShape, MaterialTheme.colorScheme.primaryContainer) {
                                             Box(contentAlignment = Alignment.Center) { Text(emoji[item.type] ?: "🧩") }
@@ -248,7 +285,7 @@ class MainActivity : ComponentActivity() {
                     else -> {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Fingerprint unlock", Modifier.weight(1f))
-                            Switch(hasFinger, { on ->
+                            Switch(hasFinger, colors = SwitchDefaults.colors(checkedTrackColor = Violet, uncheckedTrackColor = Color(0xFF39394A)), onCheckedChange = { on ->
                                 if (on) finger(true) { status = it; hasFinger = vault.hasFinger }
                                 else { vault.disableFinger(); hasFinger = false; status = "" }
                             })
@@ -263,10 +300,26 @@ class MainActivity : ComponentActivity() {
                                 Text("Internet permission: none")
                             }
                         }
-                        Button({ vault.lock(); data = null }, Modifier.fillMaxWidth()) { Text("Lock now") }
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp), Arrangement.spacedBy(8.dp)) {
+                                Text("Backup", style = MaterialTheme.typography.titleMedium)
+                                Text("Encrypted .kyr file")
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Button({ dialog = "export" }, colors = violet()) { Text("Export") }
+                                    OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); opener.launch(arrayOf("*/*")) }) { Text("Import") }
+                                }
+                            }
+                        }
+                        Button({ lock() }, Modifier.fillMaxWidth(), colors = violet()) { Text("Lock now") }
                     }
-                }
+                } } }
             }
+        }
+        if (dialog == "export") BackupDialog(d, true, { dialog = "" }) {}
+        if (incoming != null) BackupDialog(d, false, { incoming = null }) { other ->
+            val added = other.items.filter { o -> d.items.none { it.id == o.id } }
+            commit(Data((d.folders + other.folders).distinct(), d.items + added))
+            toast("Imported ${added.size} new items")
         }
         if (dialog == "add") ModalBottomSheet({ dialog = "" }) {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -288,7 +341,7 @@ class MainActivity : ComponentActivity() {
                 if (n.isNotEmpty() && n != "All" && n != favs && n !in d.folders) commit(d.copy(folders = d.folders + n))
                 name = ""; dialog = ""
             }) { Text("Create") }
-        }, title = { Text("New folder") }, text = { OutlinedTextField(name, { name = it }, singleLine = true) })
+        }, title = { Text("New folder") }, text = { Input(name, { name = it }, singleLine = true) })
         if (dialog == "remove") Confirm("Delete folder? Items move to General.", "Delete", {
             commit(Data(d.folders - folder, d.items.map { if (it.folder == folder) it.copy(folder = "General") else it }))
             folder = "All"; dialog = ""
@@ -313,17 +366,17 @@ class MainActivity : ComponentActivity() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton({ back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 Text("${emoji[item.type] ?: "🧩"} ${item.type}", Modifier.weight(1f))
-                if (edit) Button({ done(item, false) }, enabled = item.title.isNotBlank()) { Text("Save") }
+                if (edit) Button({ done(item, false) }, enabled = item.title.isNotBlank(), colors = violet()) { Text("Save") }
                 else FilledTonalButton({ edit = true }) { Text("Edit") }
             }
             if (edit) {
-                OutlinedTextField(item.title, { item = item.copy(title = it) }, Modifier.fillMaxWidth(), label = { Text("Title") })
+                Input(item.title, { item = item.copy(title = it) }, Modifier.fillMaxWidth(), label = { Text("Title") })
                 Chips(folders, item.folder) { item = item.copy(folder = it) }
             } else Text(item.title, style = MaterialTheme.typography.headlineMedium)
             item.fields.forEachIndexed { i, f ->
                 val masked = f.secret && i !in shown
                 if (edit) {
-                    OutlinedTextField(f.value, { change(i, f.copy(value = it)) }, Modifier.fillMaxWidth(), label = { Text(f.label) },
+                    Input(f.value, { change(i, f.copy(value = it)) }, Modifier.fillMaxWidth(), label = { Text(f.label) },
                         visualTransformation = if (masked) PasswordVisualTransformation() else VisualTransformation.None,
                         keyboardOptions = if (f.secret) KeyboardOptions(keyboardType = KeyboardType.Password) else KeyboardOptions.Default,
                         trailingIcon = {
@@ -347,7 +400,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (edit) {
-                OutlinedTextField(label, { label = it }, Modifier.fillMaxWidth(), label = { Text("New custom field name") })
+                Input(label, { label = it }, Modifier.fillMaxWidth(), label = { Text("New custom field name") })
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(hidden, { hidden = it })
                     Text("Hidden value", Modifier.weight(1f))
@@ -391,8 +444,86 @@ class MainActivity : ComponentActivity() {
             }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedButton({ round++ }) { Text("New") }
-                Button({ use(password) }) { Text(action) }
+                Button({ use(password) }, colors = violet()) { Text(action) }
             }
         }
+    }
+
+    @Composable
+    private fun violet() = ButtonDefaults.buttonColors(containerColor = Violet, contentColor = Color.White)
+
+    @Composable
+    private fun Input(value: String, onChange: (String) -> Unit, modifier: Modifier = Modifier,
+        label: (@Composable () -> Unit)? = null, placeholder: (@Composable () -> Unit)? = null,
+        leadingIcon: (@Composable () -> Unit)? = null, trailingIcon: (@Composable () -> Unit)? = null,
+        singleLine: Boolean = false, shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(16.dp),
+        visualTransformation: VisualTransformation = VisualTransformation.None,
+        keyboardOptions: KeyboardOptions = KeyboardOptions.Default) =
+        OutlinedTextField(value, onChange, modifier, label = label, placeholder = placeholder, leadingIcon = leadingIcon,
+            trailingIcon = trailingIcon, singleLine = singleLine, shape = shape, visualTransformation = visualTransformation,
+            keyboardOptions = keyboardOptions, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Cyan,
+                focusedLabelColor = Cyan, cursorColor = Cyan, unfocusedBorderColor = Line,
+                focusedContainerColor = InputBg, unfocusedContainerColor = InputBg))
+
+    @Composable
+    private fun NavPill(tab: Int, pick: (Int) -> Unit) {
+        val tabs = listOf("Vault" to Icons.Default.Lock, "Generator" to Icons.Default.Refresh, "Settings" to Icons.Default.Settings)
+        BoxWithConstraints(Modifier.padding(16.dp).fillMaxWidth().height(68.dp).clip(CircleShape)
+            .background(Color(0xFF0D0D18)).border(1.dp, Line, CircleShape).padding(6.dp)) {
+            val width = maxWidth / 3
+            val x by animateDpAsState(width * tab, spring(dampingRatio = 0.7f, stiffness = 400f), label = "pill")
+            Box(Modifier.offset(x = x).width(width).fillMaxHeight().clip(CircleShape)
+                .background(Brush.horizontalGradient(listOf(Violet, Neon))))
+            Row(Modifier.fillMaxSize()) {
+                tabs.forEachIndexed { i, (text, icon) ->
+                    Column(Modifier.weight(1f).fillMaxHeight().clip(CircleShape).clickable { pick(i) },
+                        Arrangement.Center, Alignment.CenterHorizontally) {
+                        Icon(icon, null, tint = if (i == tab) Color.White else Muted)
+                        Text(text, color = if (i == tab) Color.White else Muted, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun BackupDialog(d: Data, export: Boolean, close: () -> Unit, merge: (Data) -> Unit) {
+        var pass by remember { mutableStateOf("") }
+        var again by remember { mutableStateOf("") }
+        var msg by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+        val secret = KeyboardOptions(keyboardType = KeyboardType.Password)
+        AlertDialog(close, {
+            TextButton({
+                if (export && (pass.length < 8 || pass != again)) msg = "Use 8+ characters and type it twice"
+                else {
+                    busy = true
+                    scope.launch {
+                        try {
+                            if (export) {
+                                outgoing = withContext(Dispatchers.Default) { vault.exportBackup(d, pass) }
+                                pickedAt = SystemClock.elapsedRealtime()
+                                saver.launch("Keyora-${java.time.LocalDate.now()}.kyr")
+                            } else {
+                                val bytes = incoming!!
+                                merge(withContext(Dispatchers.Default) { vault.readBackup(bytes, pass) })
+                            }
+                            close()
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { msg = "Wrong password or not a Keyora backup"; busy = false }
+                    }
+                }
+            }, enabled = !busy) { Text(if (busy) "Please wait…" else if (export) "Export" else "Import") }
+        }, dismissButton = { TextButton(close) { Text("Cancel") } },
+            title = { Text(if (export) "Set a backup password" else "Enter backup password") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Input(pass, { pass = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = secret)
+                    if (export) Input(again, { again = it }, singleLine = true, label = { Text("Repeat") },
+                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = secret)
+                    Text(msg, color = MaterialTheme.colorScheme.error)
+                }
+            })
     }
 }

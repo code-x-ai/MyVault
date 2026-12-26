@@ -2,8 +2,8 @@
   <!-- No INTERNET permission: the app cannot send data anywhere itself -->
   <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
   <uses-permission android:name="android.permission.USE_FINGERPRINT"/>
-  <application android:label="MyVault" android:allowBackup="false" android:icon="@android:drawable/ic_lock_lock"
-      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+  <application android:label="Keyora" android:allowBackup="false" android:icon="@mipmap/ic_launcher"
+      android:theme="@style/Theme.Keyora">
     <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize"
         android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode">
       <intent-filter>

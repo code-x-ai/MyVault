@@ -40,9 +40,9 @@ class Vault(ctx: Context) {
             .setUserAuthenticationRequired(bio).setInvalidatedByBiometricEnrollment(bio).build()
         return KeyGenerator.getInstance("AES", "AndroidKeyStore").run { init(spec); generateKey() }
     }
-    private fun pinKey(pin: String, salt: ByteArray) = SecretKeySpec(
+    private fun pinKey(pin: String, salt: ByteArray, rounds: Int = 310_000) = SecretKeySpec(
         SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            .generateSecret(PBEKeySpec(pin.toCharArray(), salt, 310_000, 256)).encoded, "AES")
+            .generateSecret(PBEKeySpec(pin.toCharArray(), salt, rounds, 256)).encoded, "AES")
 
     private fun put(n: String, b: ByteArray) = prefs.edit().putString(n, Base64.encodeToString(b, Base64.NO_WRAP)).apply()
     private fun get(n: String) = Base64.decode(prefs.getString(n, "")!!, Base64.NO_WRAP)
@@ -94,19 +94,35 @@ class Vault(ctx: Context) {
         } else if (info.isInsideSecureHardware) "Hardware-backed" else "Software only"
     }.getOrDefault("Could not check")
 
-    fun save(d: Data) {
+    // .kyr file: "KEYORA" + version, 16-byte salt, 12-byte IV, AES-256-GCM data
+    private val magic = "KEYORA".toByteArray() + byteArrayOf(1)
+    fun exportBackup(d: Data, password: String): ByteArray {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        return magic + salt + seal(pinKey(password, salt, 600_000), toJson(d).toByteArray())
+    }
+    fun readBackup(b: ByteArray, password: String): Data {
+        require(b.size > 51 && b.copyOf(7).contentEquals(magic))
+        return fromJson(String(open(pinKey(password, b.copyOfRange(7, 23), 600_000), b.copyOfRange(23, b.size))))
+    }
+
+    private fun toJson(d: Data): String {
         val items = d.items.map { i ->
             JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder).put("fav", i.fav)
                 .put("fields", JSONArray(i.fields.map { JSONObject().put("l", it.label).put("v", it.value).put("s", it.secret) }))
         }
-        val json = JSONObject().put("folders", JSONArray(d.folders)).put("items", JSONArray(items)).toString()
-        val bytes = seal(key!!, json.toByteArray())
+        return JSONObject().put("folders", JSONArray(d.folders)).put("items", JSONArray(items)).toString()
+    }
+
+    fun save(d: Data) {
+        val bytes = seal(key!!, toJson(d).toByteArray())
         val out = file.startWrite()
         try { out.write(bytes); file.finishWrite(out) } catch (e: Exception) { file.failWrite(out); throw e }
     }
 
-    fun load(): Data {
-        val j = JSONObject(String(open(key!!, file.readFully())))
+    fun load() = fromJson(String(open(key!!, file.readFully())))
+
+    private fun fromJson(text: String): Data {
+        val j = JSONObject(text)
         fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
         val f = j.getJSONArray("folders")
         return Data((0 until f.length()).map { f.getString(it) }, j.getJSONArray("items").objects().map { i ->
