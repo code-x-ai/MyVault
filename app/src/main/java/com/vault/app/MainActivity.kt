@@ -9,6 +9,10 @@ import android.os.*
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import android.widget.Toast
 import android.net.Uri
+import android.content.Intent
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.foundation.pager.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.ui.graphics.lerp
@@ -117,7 +121,9 @@ class MainActivity : ComponentActivity() {
         light = ui.getBoolean("light", false)
         folderView = ui.getBoolean("folders", true)
         minutes = ui.getInt("min", 1)
-        setContent {
+        clipSeconds = ui.getInt("clip", 30)
+        setContent { SecureClipboard {
+            LaunchedEffect(splash, resumed) { if (splash && resumed) { delay(1600); splash = false } }
             LaunchedEffect(light) {
                 val bars = if (light) SystemBarStyle.light(0, 0) else SystemBarStyle.dark(0)
                 enableEdgeToEdge(bars, bars)
@@ -131,19 +137,21 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme(if (light) lightScheme else scheme) {
                 Surface(Modifier.fillMaxSize()) {
-                    Box(Modifier.safeDrawingPadding()) { Crossfade(data != null, animationSpec = tween(350), label = "lock") { unlocked -> if (!unlocked) LockScreen() else data?.let { Home(it) } }
+                    Box(Modifier.safeDrawingPadding()) { Crossfade(if (splash) 0 else if (data == null) 1 else 2, animationSpec = tween(450), label = "screen") { screen ->
+                        when (screen) { 0 -> Splash(); 1 -> LockScreen(); else -> data?.let { Home(it) } }
+                    }
                         viewing?.let { f ->
                             Surface(Modifier.fillMaxSize()) {
-                                Viewer(f.name, f.type, remember(f) { vault.readFile(f.id) }, { lastTouch = SystemClock.elapsedRealtime() }) { viewing = null }
+                                Viewer(f.name, f.type, remember(f) { vault.readFile(f.id) }, { lastTouch = SystemClock.elapsedRealtime() }, { copy(it) }) { viewing = null }
                             }
                         }
                     }
                 }
             }
-        }
+        } }
     }
     override fun onResume() { super.onResume(); resumed = true }
-    override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) lock() }
+    override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) { lock(); splash = true } }
 
     private var outgoing: File? = null
     private var incoming by mutableStateOf<File?>(null)
@@ -153,6 +161,8 @@ class MainActivity : ComponentActivity() {
     private var light by mutableStateOf(false)
     private var folderView by mutableStateOf(true)
     private var minutes by mutableStateOf(1)
+    private var clipSeconds by mutableStateOf(30)
+    private var splash by mutableStateOf(true)
     private var lastTouch = 0L
     private val ui by lazy { getSharedPreferences("ui", 0) }
     override fun onUserInteraction() { super.onUserInteraction(); lastTouch = SystemClock.elapsedRealtime() }
@@ -211,8 +221,8 @@ class MainActivity : ComponentActivity() {
         val clip = ClipData.newPlainText("", value)
         clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
         cm.setPrimaryClip(clip)
-        Toast.makeText(this, "Copied. Clears in 30 s", Toast.LENGTH_SHORT).show()
-        Handler(Looper.getMainLooper()).postDelayed({ cm.clearPrimaryClip() }, 30_000)
+        toast("Copied. Clears in $clipSeconds s")
+        startService(Intent(this, ClipService::class.java).putExtra("s", clipSeconds))
     }
 
     @Composable
@@ -306,7 +316,8 @@ class MainActivity : ComponentActivity() {
             if (current != null) Editor(current, d.folders, d.items.any { it.id == current.id }) { result, delete ->
                 if (result != null) {
                     val others = d.items.filter { it.id != result.id }
-                    commit(d.copy(items = if (delete) others else others + result))
+                    commit(if (delete) d.copy(items = others, bin = d.bin + current.copy(deletedAt = System.currentTimeMillis()))
+                        else d.copy(items = others + result))
                 }
                 editing = null
             } else Scaffold(
@@ -395,6 +406,11 @@ class MainActivity : ComponentActivity() {
                                 Text("Auto-lock after $minutes min of inactivity")
                                 Slider(minutes.toFloat(), { minutes = it.roundToInt(); ui.edit().putInt("min", minutes).apply() },
                                     valueRange = 1f..10f, steps = 8)
+                                Text("Clear clipboard after $clipSeconds seconds")
+                                Slider(clipSeconds.toFloat(), { clipSeconds = it.roundToInt(); ui.edit().putInt("clip", clipSeconds).apply() },
+                                    valueRange = 30f..120f, steps = 5)
+                                OutlinedButton({ dialog = "pin" }, Modifier.fillMaxWidth()) { Text("Change PIN") }
+                                OutlinedButton({ dialog = "bin" }, Modifier.fillMaxWidth()) { Text("Recycle bin (${d.bin.size})") }
                                 Panel("Your vault") {
                                     Text("${d.items.size} items · ${d.items.sumOf { it.files.size }} attachments")
                                     d.folders.forEach { f ->
@@ -421,10 +437,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        if (dialog == "pin") PinDialog { dialog = "" }
+        if (dialog == "bin") Bin(d, { commit(it) }) { dialog = "" }
         if (dialog == "export") BackupDialog(d, true, { dialog = "" }) {}
         if (incoming != null) BackupDialog(d, false, { incoming?.delete(); incoming = null }) { other ->
             val added = other.items.filter { o -> d.items.none { it.id == o.id } }
-            commit(Data((d.folders + other.folders).distinct(), d.items + added))
+            commit(d.copy(folders = (d.folders + other.folders).distinct(), items = d.items + added,
+                bin = d.bin.filter { b -> added.none { it.id == b.id } }))
             toast("Imported ${added.size} new items")
         }
         if (dialog == "add") ModalBottomSheet({ dialog = "" }) {
@@ -448,8 +467,9 @@ class MainActivity : ComponentActivity() {
                 name = ""; dialog = ""
             }) { Text("Create") }
         }, title = { Text("New folder") }, text = { Input(name, { name = it }, singleLine = true) })
-        if (dialog == "remove") Confirm("Delete folder? Items move to General.", "Delete", {
-            commit(Data(d.folders - folder, d.items.map { if (it.folder == folder) it.copy(folder = "General") else it }))
+        if (dialog == "remove") Confirm("Delete folder? Its items move to the Recycle bin.", "Delete", {
+            val (gone, kept) = d.items.partition { it.folder == folder }
+            commit(d.copy(folders = d.folders - folder, items = kept, bin = d.bin + gone.map { it.copy(deletedAt = System.currentTimeMillis()) }))
             folder = "All"; dialog = ""
         }) { dialog = "" }
     }
@@ -523,7 +543,7 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.padding(24.dp)) { Generator("Use password") { change(i, item.fields[i].copy(value = it)); genFor = null } }
             }
         }
-        if (ask == "delete") Confirm("Delete this item for ever?", "Delete", { done(item, true) }) { ask = "" }
+        if (ask == "delete") Confirm("Move this item to the Recycle bin?", "Move", { done(item, true) }) { ask = "" }
         if (ask == "discard") Confirm("Discard unsaved changes?", "Discard", { done(null, false) }) { ask = "" }
     }
 
@@ -622,6 +642,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Attachments(item: Item, edit: Boolean, change: (List<Att>) -> Unit) {
         var msg by remember { mutableStateOf("") }
+        var draft by remember { mutableStateOf<Att?>(null) }
         val files by rememberUpdatedState(item.files)
         LaunchedEffect(picked) {
             val uri = picked ?: return@LaunchedEffect
@@ -639,20 +660,141 @@ class MainActivity : ComponentActivity() {
             val size = remember(f.id) { vault.fileSize(f.id) }
             Card({ viewing = f }, Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Avatar(if (f.type.startsWith("image/")) Icons.Rounded.Image else if (f.type.startsWith("audio/")) Icons.Rounded.MusicNote else Icons.Rounded.PictureAsPdf)
+                    Avatar(if (f.type.startsWith("image/")) Icons.Rounded.Image else if (f.type.startsWith("audio/")) Icons.Rounded.MusicNote else if (f.type.startsWith("text/")) Icons.Rounded.Description else Icons.Rounded.PictureAsPdf)
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
                         Text(f.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text("$format · ${readable(size)}", style = MaterialTheme.typography.bodySmall)
                     }
+                    if (edit && f.type.startsWith("text/")) IconButton({ draft = f }) { Icon(Icons.Rounded.Edit, "Edit text") }
                     if (edit) IconButton({ change(item.files - f) }) { Icon(Icons.Rounded.Close, "Remove file") }
                 }
             }
         }
         if (edit) {
-            OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); filePicker.launch(arrayOf("image/*", "application/pdf", "audio/*")) }) { Icon(Icons.Rounded.AttachFile, null, Modifier.padding(end = 8.dp)); Text("Attach file") }
-            Text("Image 5 MB · PDF 10 MB · Audio 4 MB", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); filePicker.launch(arrayOf("image/*", "application/pdf", "audio/*", "text/*")) }) { Icon(Icons.Rounded.AttachFile, null, Modifier.padding(end = 8.dp)); Text("Attach file") }
+            OutlinedButton({ draft = Att("", "", "text/plain") }) { Text("New text file") }
+            Text("Image 5 MB · PDF 10 MB · Audio 4 MB · Text 2 MB", style = MaterialTheme.typography.bodySmall)
             if (msg.isNotEmpty()) Text(msg, color = MaterialTheme.colorScheme.error)
         }
+        draft?.let { old -> TextDialog(old, { draft = null }) { att -> change(files - old + att); draft = null } }
+    }
+
+    @Composable
+    private fun SecureClipboard(content: @Composable () -> Unit) {
+        val base = LocalClipboardManager.current
+        val safe = remember(base) {
+            object : androidx.compose.ui.platform.ClipboardManager by base {
+                override fun setText(annotatedString: AnnotatedString) { copy(annotatedString.text) }
+            }
+        }
+        CompositionLocalProvider(LocalClipboardManager provides safe, content = content)
+    }
+
+    @Composable
+    private fun Splash() {
+        val wave by rememberInfiniteTransition(label = "wave")
+            .animateFloat(0f, 1f, infiniteRepeatable(tween(1500, easing = LinearEasing)), label = "ring")
+        val pop = remember { Animatable(0.6f) }
+        LaunchedEffect(Unit) { pop.animateTo(1f, spring(dampingRatio = 0.5f, stiffness = 200f)) }
+        val color = MaterialTheme.colorScheme.primary
+        Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
+            Box(Modifier.size(340.dp), Alignment.Center) {
+                Canvas(Modifier.fillMaxSize()) {
+                    repeat(3) { i ->
+                        val p = (wave + i / 3f) % 1f
+                        drawCircle(color, size.minDimension / 2 * (0.5f + 0.5f * p), alpha = (1f - p) * 0.6f, style = Stroke(3.dp.toPx()))
+                    }
+                }
+                Image(painterResource(R.drawable.logo), "Keyora logo",
+                    Modifier.size(180.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value }.clip(RoundedCornerShape(42.dp)))
+            }
+            Text("Keyora", style = MaterialTheme.typography.displaySmall)
+        }
+    }
+
+    @Composable
+    private fun TextDialog(old: Att, close: () -> Unit, saved: (Att) -> Unit) {
+        var name by remember { mutableStateOf(old.name.removeSuffix(".txt")) }
+        var text by remember { mutableStateOf(if (old.id.isEmpty()) "" else vault.readFile(old.id).decodeToString()) }
+        AlertDialog({}, {
+            TextButton({
+                val att = Att(UUID.randomUUID().toString(), name.trim().ifEmpty { "Note" } + ".txt", "text/plain")
+                vault.writeFile(att.id, text.toByteArray())
+                saved(att)
+            }) { Text("Save") }
+        }, dismissButton = { TextButton(close) { Text("Cancel") } }, title = { Text("Text file") }, text = {
+            SecureClipboard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Input(name, { name = it }, singleLine = true, label = { Text("Name") })
+                    Input(text, { text = it }, Modifier.fillMaxWidth().height(240.dp), label = { Text("Content") })
+                }
+            }
+        })
+    }
+
+    @Composable
+    private fun PinDialog(close: () -> Unit) {
+        var old by remember { mutableStateOf("") }
+        var new by remember { mutableStateOf("") }
+        var again by remember { mutableStateOf("") }
+        var msg by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+        val digits = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+        AlertDialog(close, {
+            TextButton({
+                if (new.length !in 6..12 || !new.all { it.isDigit() } || new != again) msg = "New PIN: 6 to 12 digits, typed twice"
+                else {
+                    busy = true
+                    scope.launch {
+                        if (withContext(Dispatchers.Default) { vault.changePin(old, new) }) { toast("PIN changed"); close() }
+                        else { msg = vault.waitSeconds().let { if (it > 0) "Wait $it s" else "Current PIN is wrong" }; busy = false }
+                    }
+                }
+            }, enabled = !busy) { Text("Change") }
+        }, dismissButton = { TextButton(close) { Text("Cancel") } }, title = { Text("Change PIN") }, text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Input(old, { old = it }, label = { Text("Current PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = digits)
+                Input(new, { new = it }, label = { Text("New PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = digits)
+                Input(again, { again = it }, label = { Text("Repeat new PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = digits)
+                Text(msg, color = MaterialTheme.colorScheme.error)
+            }
+        })
+    }
+
+    @Composable
+    private fun Bin(d: Data, commit: (Data) -> Unit, close: () -> Unit) {
+        var doomed by remember { mutableStateOf(listOf<Item>()) }
+        fun restore(list: List<Item>) = commit(d.copy(folders = (d.folders + list.map { it.folder }).distinct(),
+            items = d.items + list.map { it.copy(deletedAt = 0) }, bin = d.bin - list.toSet()))
+        ModalBottomSheet(close) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), Arrangement.spacedBy(8.dp)) {
+                Text("Recycle bin", style = MaterialTheme.typography.titleLarge)
+                Text(if (d.bin.isEmpty()) "The bin is empty." else "Deleted for good after 30 days.")
+                d.bin.groupBy { it.folder }.forEach { (folder, list) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(folder, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        TextButton({ restore(list) }) { Text("Restore all") }
+                    }
+                    list.forEach { i ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Avatar(icon(i.type))
+                            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                Text(i.title, maxLines = 1)
+                                Text("${30 - (System.currentTimeMillis() - i.deletedAt) / 86_400_000} days left", style = MaterialTheme.typography.bodySmall)
+                            }
+                            IconButton({ restore(listOf(i)) }) { Icon(Icons.Rounded.Restore, "Restore") }
+                            IconButton({ doomed = listOf(i) }) { Icon(Icons.Rounded.DeleteForever, "Delete for ever") }
+                        }
+                    }
+                }
+                if (d.bin.isNotEmpty()) Button({ doomed = d.bin }, Modifier.fillMaxWidth(), colors = violet()) { Text("Empty recycle bin") }
+            }
+        }
+        if (doomed.isNotEmpty()) Confirm("Delete ${doomed.size} item(s) for ever?", "Delete", {
+            commit(d.copy(bin = d.bin - doomed.toSet()))
+            doomed = emptyList()
+        }) { doomed = emptyList() }
     }
 
     @Composable

@@ -1,1 +1,1 @@
-<resources><color name="obsidian">#080812</color><style name="Theme.Keyora" parent="@android:style/Theme.Material.NoActionBar"><item name="android:windowBackground">@color/obsidian</item></style></resources>
+<resources><color name="obsidian">#080812</color><style name="Theme.Keyora" parent="@android:style/Theme.Material.NoActionBar"><item name="android:windowBackground">@drawable/splash</item><item name="android:windowSplashScreenBackground">@color/obsidian</item></style></resources>

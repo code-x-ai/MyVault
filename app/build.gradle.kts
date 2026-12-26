@@ -6,8 +6,9 @@ plugins {
 android {
     namespace = "com.vault.app"
     compileSdk = 35
-    defaultConfig { applicationId = "com.vault.app"; minSdk = 28; targetSdk = 35; versionCode = 5; versionName = "5.0" }
-    buildTypes { release { isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt")) } }
+    defaultConfig { applicationId = "com.vault.app"; minSdk = 28; targetSdk = 35; versionCode = 6; versionName = "6.0" }
+    buildTypes { release { isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") } }
+    packaging { resources { excludes += "META-INF/versions/**" } }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
@@ -17,4 +18,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 }

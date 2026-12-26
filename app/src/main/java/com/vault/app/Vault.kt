@@ -15,9 +15,9 @@ import javax.crypto.*
 import javax.crypto.spec.*
 
 data class Field(val label: String, val value: String = "", val secret: Boolean = false)
-data class Item(val id: String, val type: String, val title: String, val folder: String, val fields: List<Field>, val fav: Boolean = false, val files: List<Att> = emptyList())
+data class Item(val id: String, val type: String, val title: String, val folder: String, val fields: List<Field>, val fav: Boolean = false, val files: List<Att> = emptyList(), val deletedAt: Long = 0)
 data class Att(val id: String, val name: String, val type: String)
-data class Data(val folders: List<String>, val items: List<Item>)
+data class Data(val folders: List<String>, val items: List<Item>, val bin: List<Item> = emptyList())
 
 class Vault(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("v", 0)
@@ -81,6 +81,15 @@ class Vault(ctx: Context) {
         } catch (e: AEADBadTagException) { false }
     }
 
+    fun changePin(old: String, new: String): Boolean {
+        if (!unlock(old)) return false
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val blob = seal(hwKey("pin", false), seal(pinKey(new, salt, fast), key!!.encoded))
+        prefs.edit().putString("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+            .putString("pin", Base64.encodeToString(blob, Base64.NO_WRAP)).putInt("rounds", fast).commit()
+        return true
+    }
+
     fun fingerCipher(enable: Boolean): Cipher =
         if (enable) { ks.deleteEntry("bio"); cipher(Cipher.ENCRYPT_MODE, hwKey("bio", true)) }
         else cipher(Cipher.DECRYPT_MODE, hwKey("bio", true), get("bio").copyOf(12))
@@ -107,7 +116,8 @@ class Vault(ctx: Context) {
 
     // .kyr v2: "KEYORA", version, salt, then separately encrypted records (data, then each attachment)
     private val magic = "KEYORA".toByteArray()
-    fun exportBackup(d: Data, password: String, target: File) {
+    fun exportBackup(all: Data, password: String, target: File) {
+        val d = all.copy(bin = emptyList())
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val k = pinKey(password, salt, 600_000)
         DataOutputStream(target.outputStream().buffered()).use { out ->
@@ -139,8 +149,8 @@ class Vault(ctx: Context) {
     fun readFile(id: String) = open(key!!, path(id).readBytes())
 
     private fun toJson(d: Data): String {
-        val items = d.items.map { i ->
-            JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder).put("fav", i.fav).put("files", JSONArray(i.files.map { JSONObject().put("i", it.id).put("n", it.name).put("t", it.type) }))
+        val items = (d.items + d.bin).map { i ->
+            JSONObject().put("id", i.id).put("type", i.type).put("title", i.title).put("folder", i.folder).put("fav", i.fav).put("del", i.deletedAt).put("files", JSONArray(i.files.map { JSONObject().put("i", it.id).put("n", it.name).put("t", it.type) }))
                 .put("fields", JSONArray(i.fields.map { JSONObject().put("l", it.label).put("v", it.value).put("s", it.secret) }))
         }
         return JSONObject().put("folders", JSONArray(d.folders)).put("items", JSONArray(items)).toString()
@@ -150,20 +160,27 @@ class Vault(ctx: Context) {
         val bytes = seal(key!!, toJson(d).toByteArray())
         val out = file.startWrite()
         try { out.write(bytes); file.finishWrite(out) } catch (e: Exception) { file.failWrite(out); throw e }
-        val keep = d.items.flatMap { i -> i.files.map { it.id } }.toSet()
+        val keep = (d.items + d.bin).flatMap { i -> i.files.map { it.id } }.toSet()
         dir.listFiles()?.filter { it.name !in keep }?.forEach { it.delete() }
     }
 
-    fun load() = fromJson(String(open(key!!, file.readFully())))
+    fun load(): Data {
+        val d = fromJson(String(open(key!!, file.readFully())))
+        val limit = System.currentTimeMillis() - 30L * 86_400_000
+        val kept = d.bin.filter { it.deletedAt > limit }
+        return if (kept.size == d.bin.size) d else d.copy(bin = kept).also { save(it) }
+    }
 
     private fun fromJson(text: String): Data {
         val j = JSONObject(text)
         fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
         val f = j.getJSONArray("folders")
-        return Data((0 until f.length()).map { f.getString(it) }, j.getJSONArray("items").objects().map { i ->
+        val all = j.getJSONArray("items").objects().map { i ->
             Item(i.getString("id"), i.getString("type"), i.getString("title"), i.getString("folder"),
                 i.getJSONArray("fields").objects().map { Field(it.getString("l"), it.getString("v"), it.getBoolean("s")) }, i.optBoolean("fav"),
-                i.optJSONArray("files")?.objects()?.map { Att(it.getString("i"), it.getString("n"), it.getString("t")) } ?: emptyList())
-        })
+                i.optJSONArray("files")?.objects()?.map { Att(it.getString("i"), it.getString("n"), it.getString("t")) } ?: emptyList(), i.optLong("del"))
+        }
+        val (bin, items) = all.partition { it.deletedAt > 0 }
+        return Data((0 until f.length()).map { f.getString(it) }, items, bin)
     }
 }

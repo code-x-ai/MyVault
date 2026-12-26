@@ -32,6 +32,17 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -43,7 +54,8 @@ fun Vault.attach(resolver: ContentResolver, uri: Uri): Att {
         type.startsWith("image/") -> 5
         type == "application/pdf" -> 10
         type.startsWith("audio/") -> 4
-        else -> error("Only images, PDF and audio are allowed")
+        type.startsWith("text/") -> 2
+        else -> error("Only images, PDF, audio and text files are allowed")
     }
     val bytes = resolver.openInputStream(uri)!!.use { input ->
         val out = ByteArrayOutputStream()
@@ -63,7 +75,7 @@ fun Vault.attach(resolver: ContentResolver, uri: Uri): Att {
 
 // In-app viewers work from memory: no decrypted copy is written to storage
 @Composable
-fun Viewer(name: String, type: String, bytes: ByteArray, active: () -> Unit, close: () -> Unit) {
+fun Viewer(name: String, type: String, bytes: ByteArray, active: () -> Unit, copy: (String) -> Unit, close: () -> Unit) {
     BackHandler(onBack = close)
     Column(Modifier.fillMaxSize().padding(16.dp), Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -72,7 +84,8 @@ fun Viewer(name: String, type: String, bytes: ByteArray, active: () -> Unit, clo
         }
         when {
             type.startsWith("image/") -> Picture(bytes)
-            type == "application/pdf" -> Pdf(bytes)
+            type == "application/pdf" -> Pdf(bytes, copy, active)
+            type.startsWith("text/") -> TextContent(remember { bytes.decodeToString() }, copy, active)
             else -> Audio(bytes, active)
         }
     }
@@ -116,7 +129,7 @@ private fun openPdf(context: Context, bytes: ByteArray): PdfRenderer {
 }
 
 @Composable
-private fun Pdf(bytes: ByteArray) {
+private fun Pages(bytes: ByteArray) {
     val context = LocalContext.current
     val pdf = remember { runCatching { openPdf(context, bytes) }.getOrNull() }
     if (pdf == null) { Text("Cannot open this PDF (it may be password protected)"); return }
@@ -185,5 +198,66 @@ private fun Audio(bytes: ByteArray, active: () -> Unit) {
                 IconButton({ seek(player.currentPosition + 10_000f) }) { Icon(Icons.Rounded.Forward10, "Forward 10 seconds", Modifier.size(36.dp)) }
             }
         } else Text(if (total < 0) "Cannot play this file" else "Loading")
+    }
+}
+
+@Composable
+private fun Pdf(bytes: ByteArray, copy: (String) -> Unit, active: () -> Unit) {
+    var asText by remember { mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(!asText, { asText = false }, { Text("Pages") })
+        FilterChip(asText, { asText = true }, { Text("Text, search, copy") })
+    }
+    if (!asText) Pages(bytes) else {
+        val context = LocalContext.current
+        val text by produceState<String?>(null) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    PDFBoxResourceLoader.init(context.applicationContext)
+                    PDDocument.load(bytes).use { PDFTextStripper().getText(it) }
+                }.getOrDefault("")
+            }
+        }
+        val found = text
+        if (found == null) CircularProgressIndicator()
+        else if (found.isBlank()) Text("No readable text. This may be a scanned PDF.")
+        else TextContent(found, copy, active)
+    }
+}
+
+private fun mark(line: String, query: String) = buildAnnotatedString {
+    append(line)
+    if (query.isNotEmpty()) {
+        var i = line.indexOf(query, ignoreCase = true)
+        while (i >= 0) {
+            addStyle(SpanStyle(background = Color(0xFF13D9E8), color = Color.Black), i, i + query.length)
+            i = line.indexOf(query, i + query.length, true)
+        }
+    }
+}
+
+@Composable
+private fun TextContent(text: String, copy: (String) -> Unit, active: () -> Unit) {
+    val lines = remember(text) { text.lines().flatMap { if (it.isEmpty()) listOf("") else it.chunked(1000) } }
+    var query by remember { mutableStateOf("") }
+    var current by remember { mutableStateOf(0) }
+    val state = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val hits = remember(query, lines) { if (query.isEmpty()) emptyList() else lines.indices.filter { lines[it].contains(query, true) } }
+    LaunchedEffect(hits) { current = 0; hits.firstOrNull()?.let { state.scrollToItem(it) } }
+    fun jump(step: Int) {
+        if (hits.isEmpty()) return
+        current = (current + step).mod(hits.size)
+        scope.launch { state.animateScrollToItem(hits[current]) }
+    }
+    OutlinedTextField(query, { query = it; active() }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Search") })
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(if (query.isEmpty()) "" else "${hits.size} matching lines", Modifier.weight(1f))
+        IconButton({ jump(-1) }) { Icon(Icons.Rounded.KeyboardArrowUp, "Previous match") }
+        IconButton({ jump(1) }) { Icon(Icons.Rounded.KeyboardArrowDown, "Next match") }
+        TextButton({ copy(text.take(200_000)) }) { Text(if (text.length > 200_000) "Copy first part" else "Copy all") }
+    }
+    SelectionContainer {
+        LazyColumn(Modifier.fillMaxSize(), state) { items(lines.size) { Text(mark(lines[it], query)) } }
     }
 }
