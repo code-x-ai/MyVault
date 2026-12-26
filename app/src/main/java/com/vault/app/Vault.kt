@@ -24,6 +24,7 @@ class Vault(ctx: Context) {
     private val file = AtomicFile(File(ctx.filesDir, "vault.bin"))
     private val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private var key: SecretKey? = null
+    private val fast = 60_000
     private val dir = File(ctx.filesDir, "att").apply { mkdirs() }
 
     val isSetUp get() = prefs.contains("pin")
@@ -56,7 +57,8 @@ class Vault(ctx: Context) {
         key = dek
         save(Data(listOf("General", "Personal", "Work", "Banking"), emptyList()))
         put("salt", salt)
-        put("pin", seal(hwKey("pin", false), seal(pinKey(pin, salt), dek.encoded)))
+        prefs.edit().putInt("rounds", fast).apply()
+        put("pin", seal(hwKey("pin", false), seal(pinKey(pin, salt, fast), dek.encoded)))
     }
 
     fun waitSeconds() = ((prefs.getLong("until", 0) - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
@@ -67,7 +69,13 @@ class Vault(ctx: Context) {
         val until = if (fails >= 5) System.currentTimeMillis() + 30_000L * (1 shl minOf(fails - 5, 7)) else 0L
         prefs.edit().putInt("fails", fails).putLong("until", until).commit()
         return try {
-            key = SecretKeySpec(open(pinKey(pin, get("salt")), open(hwKey("pin", false), get("pin"))), "AES")
+            val rounds = prefs.getInt("rounds", 310_000)
+            val dek = open(pinKey(pin, get("salt"), rounds), open(hwKey("pin", false), get("pin")))
+            key = SecretKeySpec(dek, "AES")
+            if (rounds != fast) {
+                val blob = seal(hwKey("pin", false), seal(pinKey(pin, get("salt"), fast), dek))
+                prefs.edit().putString("pin", Base64.encodeToString(blob, Base64.NO_WRAP)).putInt("rounds", fast).commit()
+            }
             prefs.edit().remove("fails").remove("until").apply()
             true
         } catch (e: AEADBadTagException) { false }
@@ -127,6 +135,7 @@ class Vault(ctx: Context) {
 
     private fun path(id: String) = File(dir, UUID.fromString(id).toString())
     fun writeFile(id: String, b: ByteArray) = path(id).writeBytes(seal(key!!, b))
+    fun fileSize(id: String) = maxOf(0L, path(id).length() - 28)
     fun readFile(id: String) = open(key!!, path(id).readBytes())
 
     private fun toJson(d: Data): String {

@@ -17,6 +17,10 @@ import androidx.compose.ui.unit.IntOffset
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import java.io.File
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.activity.SystemBarStyle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -69,9 +73,12 @@ private val scheme = darkColorScheme(tertiaryContainer = Color(0xFF253B80), prim
     onSurfaceVariant = Color(0xFFB9B9CD), surfaceContainerLow = Color(0xFF191927), surfaceContainerHigh = Color(0xFF191927),
     surfaceContainerHighest = Color(0xFF141421), outline = Muted, outlineVariant = Line, error = Color(0xFFFF5370))
 
-private val emoji = mapOf("Login" to "🔑", "Card" to "💳", "Bank" to "🏦", "Identity" to "🪪",
-    "Wi-Fi" to "📶", "Secure note" to "📝", "Custom" to "🧩",
-    "API key" to "🔐", "Access token" to "🎫", "SSH key" to "💻", "Database" to "💾", "Env secrets" to "🔧", "Recovery codes" to "🆘")
+private val icons = mapOf("Login" to Icons.Rounded.Password, "Card" to Icons.Rounded.CreditCard,
+    "Bank" to Icons.Rounded.AccountBalance, "Identity" to Icons.Rounded.Badge, "Wi-Fi" to Icons.Rounded.Wifi,
+    "Secure note" to Icons.Rounded.Description, "API key" to Icons.Rounded.Key, "Access token" to Icons.Rounded.VpnKey,
+    "SSH key" to Icons.Rounded.Terminal, "Database" to Icons.Rounded.Storage, "Env secrets" to Icons.Rounded.Code,
+    "Recovery codes" to Icons.Rounded.Restore)
+private fun icon(type: String) = icons[type] ?: Icons.Rounded.Tune
 private val templates = mapOf(
     "Login" to "Username,*Password,Website,Notes",
     "Card" to "Cardholder,*Card number,Expiry,*CVV,*Card PIN",
@@ -240,7 +247,13 @@ class MainActivity : ComponentActivity() {
             Text("DarkWorld – Your Keys. Our Secret.", color = MaterialTheme.colorScheme.secondary)
             Text(if (!isNew) "Welcome back" else if (first.isEmpty()) "Create your PIN" else "Confirm your PIN",
                 style = MaterialTheme.typography.headlineMedium)
-            Text(if (busy) "Please wait…" else if (pin.isEmpty()) "Enter 6 to 12 digits" else "●  ".repeat(pin.length))
+            Box(Modifier.height(28.dp), Alignment.Center) {
+                if (busy) CircularProgressIndicator(Modifier.size(24.dp))
+                else if (pin.isEmpty()) Text("Enter 6 to 12 digits")
+                else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    repeat(pin.length) { Box(Modifier.size(12.dp).background(MaterialTheme.colorScheme.primary, CircleShape)) }
+                }
+            }
             Text(msg, color = MaterialTheme.colorScheme.error)
             listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("⌫", "0", "✓")).forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -248,12 +261,16 @@ class MainActivity : ComponentActivity() {
                         FilledTonalButton({
                             when (k) { "⌫" -> pin = pin.dropLast(1); "✓" -> submit(); else -> pin = (pin + k).take(12) }
                         }, Modifier.size(72.dp), enabled = !busy, shape = CircleShape, contentPadding = PaddingValues(0.dp)) {
-                            Text(k, style = MaterialTheme.typography.headlineSmall)
+                            when (k) {
+                                "⌫" -> Icon(Icons.AutoMirrored.Rounded.Backspace, "Delete")
+                                "✓" -> Icon(Icons.Rounded.Check, "Unlock")
+                                else -> Text(k, style = MaterialTheme.typography.headlineSmall)
+                            }
                         }
                     }
                 }
             }
-            if (vault.hasFinger) TextButton({ finger(false) { msg = it } }) { Text("Use fingerprint") }
+            if (vault.hasFinger) TextButton({ finger(false) { msg = it } }) { Icon(Icons.Rounded.Fingerprint, null, Modifier.padding(end = 8.dp)); Text("Use fingerprint") }
         }
     }
 
@@ -279,7 +296,7 @@ class MainActivity : ComponentActivity() {
         var hasFinger by remember { mutableStateOf(vault.hasFinger) }
         val pager = rememberPagerState { 3 }
         val scope = rememberCoroutineScope()
-        val favs = "★ Favourites"
+        val favs = "Favourites"
         fun commit(n: Data) { vault.save(n); data = n }
         fun inside(i: Item, f: String) = f == "All" || (f == favs && i.fav) || i.folder == f
 
@@ -294,19 +311,19 @@ class MainActivity : ComponentActivity() {
                 editing = null
             } else Scaffold(
                 bottomBar = {
-                    NavPill({ pager.currentPage + pager.currentPageOffsetFraction }) {
+                    NavPill({ pager.currentPage + pager.currentPageOffsetFraction }, pager.targetPage) {
                         scope.launch { pager.animateScrollToPage(it, animationSpec = tween(350, easing = FastOutSlowInEasing)) }
                     }
                 },
                 floatingActionButton = {
-                    AnimatedVisibility(pager.currentPage == 0, enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut()) {
+                    AnimatedVisibility(pager.targetPage == 0, enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut()) {
                         ExtendedFloatingActionButton(text = { Text("Add") }, icon = { Icon(Icons.Default.Add, null) },
                             containerColor = Violet, contentColor = Color.White, onClick = { dialog = "add" })
                     }
                 }
             ) { pad ->
                 BackHandler(folderView && folder != "All" && pager.currentPage == 0) { folder = "All" }
-                HorizontalPager(pager, Modifier.fillMaxSize().padding(pad)) { page ->
+                HorizontalPager(pager, Modifier.fillMaxSize().padding(pad), beyondViewportPageCount = 2) { page ->
                     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)
                         .then(if (page == 0) Modifier else Modifier.verticalScroll(rememberScrollState())), Arrangement.spacedBy(12.dp)) {
                         Text(listOf("Keyora", "Generator", "Settings")[page], style = MaterialTheme.typography.headlineLarge)
@@ -328,8 +345,8 @@ class MainActivity : ComponentActivity() {
                                                     val add = tile == "+ Folder"
                                                     Card({ if (add) dialog = "folder" else folder = tile }) {
                                                         Column(Modifier.fillMaxWidth().padding(16.dp), Arrangement.spacedBy(4.dp)) {
-                                                            Text(if (tile == favs) "⭐" else if (add) "➕" else "📁", style = MaterialTheme.typography.headlineMedium)
-                                                            Text(if (add) "New folder" else tile.removePrefix("★ "), style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                                                            Avatar(if (tile == favs) Icons.Rounded.Star else if (add) Icons.Rounded.CreateNewFolder else Icons.Rounded.Folder)
+                                                            Text(if (add) "New folder" else tile, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                                                             Text(if (add) "" else "${d.items.count { inside(it, tile) }} items", style = MaterialTheme.typography.bodySmall)
                                                         }
                                                     }
@@ -347,13 +364,13 @@ class MainActivity : ComponentActivity() {
                                                 items(list, key = { it.id }) { item ->
                                                     Card(onClick = { editing = item }, modifier = Modifier.animateItem().fillMaxWidth()) {
                                                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                            Text(emoji[item.type] ?: "🧩", style = MaterialTheme.typography.headlineSmall)
+                                                            Avatar(icon(item.type))
                                                             Column(Modifier.weight(1f).padding(start = 12.dp)) {
                                                                 Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                                                                 Text("${item.type} · ${item.folder}", style = MaterialTheme.typography.bodySmall)
                                                             }
                                                             item.fields.firstOrNull { it.secret && it.value.isNotEmpty() }?.let { s ->
-                                                                TextButton({ copy(s.value) }) { Text("Copy") }
+                                                                IconButton({ copy(s.value) }) { Icon(Icons.Rounded.ContentCopy, "Copy") }
                                                             }
                                                             IconButton({ commit(d.copy(items = d.items.map { if (it.id == item.id) it.copy(fav = !it.fav) else it })) }) {
                                                                 Icon(Icons.Default.Star, "Favourite", tint = if (item.fav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
@@ -380,11 +397,14 @@ class MainActivity : ComponentActivity() {
                                     valueRange = 1f..10f, steps = 8)
                                 Panel("Your vault") {
                                     Text("${d.items.size} items · ${d.items.sumOf { it.files.size }} attachments")
-                                    d.folders.forEach { f -> Text("📁 $f: ${d.items.count { it.folder == f }}") }
+                                    d.folders.forEach { f ->
+                                        Row { Icon(Icons.Rounded.Folder, null, Modifier.padding(end = 8.dp)); Text(f, Modifier.weight(1f)); Text("${d.items.count { it.folder == f }}") }
+                                    }
                                 }
                                 Panel("Security") {
                                     Text("Vault and files: AES-256-GCM")
-                                    Text("Key protection: ${remember { vault.hardwareLevel() }}")
+                                    val level by produceState("Checking") { value = withContext(Dispatchers.IO) { vault.hardwareLevel() } }
+                                    Text("Key protection: $level")
                                     Text("Internet permission: none")
                                 }
                                 Panel("Backup") {
@@ -410,7 +430,7 @@ class MainActivity : ComponentActivity() {
         if (dialog == "add") ModalBottomSheet({ dialog = "" }) {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 templates.forEach { (type, spec) ->
-                    ListItem(headlineContent = { Text(type) }, leadingContent = { Text(emoji[type] ?: "🧩") },
+                    ListItem(headlineContent = { Text(type) }, leadingContent = { Avatar(icon(type)) },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         modifier = Modifier.clickable {
                             val fields = spec.split(",").filter { it.isNotEmpty() }
@@ -451,7 +471,8 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton({ back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-                Text("${emoji[item.type] ?: "🧩"} ${item.type}", Modifier.weight(1f))
+                Icon(icon(item.type), null, Modifier.padding(end = 8.dp), MaterialTheme.colorScheme.primary)
+                Text(item.type, Modifier.weight(1f))
                 if (edit) Button({ done(item, false) }, enabled = item.title.isNotBlank(), colors = violet()) { Text("Save") }
                 else FilledTonalButton({ edit = true }) { Text("Edit") }
             }
@@ -553,27 +574,34 @@ class MainActivity : ComponentActivity() {
                 focusedContainerColor = MaterialTheme.colorScheme.secondaryContainer, unfocusedContainerColor = MaterialTheme.colorScheme.secondaryContainer))
 
     @Composable
-    private fun NavPill(position: () -> Float, pick: (Int) -> Unit) {
-        val tabs = listOf("Vault" to Icons.Default.Lock, "Generator" to Icons.Default.Refresh, "Settings" to Icons.Default.Settings)
+    private fun NavPill(position: () -> Float, selected: Int, pick: (Int) -> Unit) {
+        val tabs = listOf("Vault" to Icons.Rounded.Lock, "Generator" to Icons.Rounded.Password, "Settings" to Icons.Rounded.Settings)
         val colors = MaterialTheme.colorScheme
         BoxWithConstraints(Modifier.padding(16.dp).fillMaxWidth().height(68.dp).clip(CircleShape)
             .background(colors.surfaceContainerLow).border(1.dp, colors.outlineVariant, CircleShape).padding(6.dp)) {
-            val width = maxWidth / 3
-            Box(Modifier.offset { IntOffset((width.toPx() * position()).roundToInt(), 0) }.width(width).fillMaxHeight()
+            // position is read only while drawing, so sliding causes no recomposition
+            Box(Modifier.width(maxWidth / 3).fillMaxHeight().graphicsLayer { translationX = size.width * position() }
                 .clip(CircleShape).background(Brush.horizontalGradient(listOf(Violet, Neon))))
             Row(Modifier.fillMaxSize()) {
-                tabs.forEachIndexed { i, (text, icon) ->
-                    val near = (1f - abs(position() - i)).coerceIn(0f, 1f)
-                    val tint = lerp(colors.onSurfaceVariant, Color.White, near)
+                tabs.forEachIndexed { i, (text, image) ->
+                    val tint by animateColorAsState(if (i == selected) Color.White else colors.onSurfaceVariant, tween(300), label = "tint")
                     Column(Modifier.weight(1f).fillMaxHeight().clip(CircleShape).clickable { pick(i) },
                         Arrangement.Center, Alignment.CenterHorizontally) {
-                        Icon(icon, null, Modifier.graphicsLayer(scaleX = 1f + 0.15f * near, scaleY = 1f + 0.15f * near), tint = tint)
+                        Icon(image, null, tint = tint)
                         Text(text, color = tint, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
         }
     }
+
+    @Composable
+    private fun Avatar(image: ImageVector) =
+        Box(Modifier.size(44.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape), Alignment.Center) {
+            Icon(image, null, tint = MaterialTheme.colorScheme.primary)
+        }
+
+    private fun readable(size: Long) = if (size < 1_048_576) "${maxOf(1L, size / 1024)} KB" else "%.1f MB".format(size / 1048576.0)
 
     @Composable
     private fun Toggle(text: String, on: Boolean, change: (Boolean) -> Unit) =
@@ -607,15 +635,21 @@ class MainActivity : ComponentActivity() {
         }
         if (edit || item.files.isNotEmpty()) Text("Attachments", style = MaterialTheme.typography.titleMedium)
         item.files.forEach { f ->
+            val format = f.name.substringAfterLast('.', f.type.substringAfter('/')).uppercase()
+            val size = remember(f.id) { vault.fileSize(f.id) }
             Card({ viewing = f }, Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("📎 ${f.name}", Modifier.weight(1f).padding(16.dp), maxLines = 1)
-                    if (edit) IconButton({ change(item.files - f) }) { Icon(Icons.Default.Close, "Remove file") }
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Avatar(if (f.type.startsWith("image/")) Icons.Rounded.Image else if (f.type.startsWith("audio/")) Icons.Rounded.MusicNote else Icons.Rounded.PictureAsPdf)
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(f.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("$format · ${readable(size)}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (edit) IconButton({ change(item.files - f) }) { Icon(Icons.Rounded.Close, "Remove file") }
                 }
             }
         }
         if (edit) {
-            OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); filePicker.launch(arrayOf("image/*", "application/pdf", "audio/*")) }) { Text("Attach file") }
+            OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); filePicker.launch(arrayOf("image/*", "application/pdf", "audio/*")) }) { Icon(Icons.Rounded.AttachFile, null, Modifier.padding(end = 8.dp)); Text("Attach file") }
             Text("Image 5 MB · PDF 10 MB · Audio 4 MB", style = MaterialTheme.typography.bodySmall)
             if (msg.isNotEmpty()) Text(msg, color = MaterialTheme.colorScheme.error)
         }

@@ -1,3 +1,4 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package com.vault.app
 
 import android.content.ContentResolver
@@ -18,6 +19,8 @@ import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,8 +67,8 @@ fun Viewer(name: String, type: String, bytes: ByteArray, active: () -> Unit, clo
     BackHandler(onBack = close)
     Column(Modifier.fillMaxSize().padding(16.dp), Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(close) { Text("Close") }
-            Text(name, maxLines = 1)
+            IconButton(close) { Icon(Icons.Rounded.Close, "Close") }
+            Text(name, maxLines = 2)
         }
         when {
             type.startsWith("image/") -> Picture(bytes)
@@ -133,12 +136,15 @@ private fun Pdf(bytes: ByteArray) {
     }
 }
 
+private fun clock(ms: Float) = "%d:%02d".format(ms.toInt() / 60000, ms.toInt() / 1000 % 60)
+
 @Composable
 private fun Audio(bytes: ByteArray, active: () -> Unit) {
     val player = remember { MediaPlayer() }
-    var ready by remember { mutableStateOf(false) }
+    var total by remember { mutableStateOf(0f) }
     var playing by remember { mutableStateOf(false) }
     var at by remember { mutableStateOf(0f) }
+    var drag by remember { mutableStateOf<Float?>(null) }
     DisposableEffect(Unit) {
         runCatching {
             player.setDataSource(object : MediaDataSource() {
@@ -151,19 +157,33 @@ private fun Audio(bytes: ByteArray, active: () -> Unit) {
                 override fun getSize() = bytes.size.toLong()
                 override fun close() {}
             })
-            player.setOnPreparedListener { ready = true }
+            player.setOnPreparedListener { total = maxOf(1, it.duration).toFloat() }
+            player.setOnErrorListener { _, _, _ -> total = -1f; true }
             player.prepareAsync()
-        }
+        }.onFailure { total = -1f }
         onDispose { player.release() }
     }
-    LaunchedEffect(ready) {
-        while (ready) {
+    LaunchedEffect(total) {
+        while (total > 0) {
             playing = player.isPlaying
             at = player.currentPosition.toFloat()
             if (playing) active()
             delay(250)
         }
     }
-    Button({ if (player.isPlaying) player.pause() else player.start() }, enabled = ready) { Text(if (playing) "Pause" else "Play") }
-    if (ready) Slider(at, { at = it; player.seekTo(it.toInt()) }, valueRange = 0f..maxOf(1f, player.duration.toFloat()))
+    fun seek(ms: Float) { at = ms.coerceIn(0f, total); player.seekTo(at.toInt()) }
+    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(16.dp), Alignment.CenterHorizontally) {
+        Icon(Icons.Rounded.MusicNote, null, Modifier.size(96.dp), MaterialTheme.colorScheme.primary)
+        if (total > 0) {
+            Slider(drag ?: at, { drag = it }, valueRange = 0f..total, onValueChangeFinished = { drag?.let { seek(it) }; drag = null })
+            Text("${clock(drag ?: at)} / ${clock(total)}")
+            Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton({ seek(player.currentPosition - 10_000f) }) { Icon(Icons.Rounded.Replay10, "Back 10 seconds", Modifier.size(36.dp)) }
+                FilledIconButton({ if (player.isPlaying) player.pause() else player.start(); playing = player.isPlaying }, Modifier.size(72.dp)) {
+                    Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, "Play or pause", Modifier.size(40.dp))
+                }
+                IconButton({ seek(player.currentPosition + 10_000f) }) { Icon(Icons.Rounded.Forward10, "Forward 10 seconds", Modifier.size(36.dp)) }
+            }
+        } else Text(if (total < 0) "Cannot play this file" else "Loading")
+    }
 }
